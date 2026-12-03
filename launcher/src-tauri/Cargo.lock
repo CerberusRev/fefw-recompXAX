@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "fefw-launcher"
-version = "0.6.1"
+version = "0.6.2-beta.1"
 dependencies = [
  "flate2",
  "serde",
