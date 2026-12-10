@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -51,6 +52,7 @@
 #include "nxrt/menu_i18n.h"
 #include "nxrt/haptic.h"
 #include "nxrt/platform.h"
+#include "nxrt/play.h"
 #include "nxrt/render_status.h"
 #include "nxrt/update_check.h"
 #include "play_selftest.h"   // play::exit_process (Quit game)
@@ -72,10 +74,15 @@ using nxrt::gfx::tr;
 using play::UiHost;
 
 const ImVec4 kOrange(1.0f, 0.66f, 0.26f, 1.0f);
-const ImVec4 kRestartTag(0.86f, 0.62f, 0.34f, 0.85f);
+const ImVec4 kRestartTag(0.88f, 0.73f, 0.46f, 1.0f);
 const ImVec4 kGreen(0.55f, 0.86f, 0.55f, 1.0f);
 const ImVec4 kRed(1.0f, 0.42f, 0.38f, 1.0f);
-const ImVec4 kAccent(0.42f, 0.78f, 0.96f, 1.0f);
+constexpr ImVec4 menu_color(unsigned rgb, float alpha = 1.0f) {
+    return ImVec4(float((rgb >> 16) & 255) / 255.0f, float((rgb >> 8) & 255) / 255.0f, float(rgb & 255) / 255.0f, alpha);
+}
+constexpr ImVec4 kAccent = menu_color(0xf0d79e);
+constexpr ImU32 kMenuScrim = IM_COL32(11, 22, 31, 124);
+constexpr float kMenuTextSize = 22.0f;
 
 enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabDebug, kTabMods, kTabCount };   // kTabMods stays last: shown only with a panel
 constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Debug", "Mods"};
@@ -222,7 +229,62 @@ Menu& menu() {
     return m;
 }
 
-float px(float v) { return v * ImGui::GetFontSize() / 16.0f; }
+float px(float v) { return v * ImGui::GetFontSize() / kMenuTextSize; }
+
+class MenuStyle {
+public:
+    explicit MenuStyle(gfx::Overlay& overlay) {
+        // The overlay already applies display scaling above 1080p. Keep the larger text at 720p and ease it down for smaller windows.
+        const float height = ImGui::GetIO().DisplaySize.y;
+        ImGui::PushFont(overlay.menu_font(), std::clamp(kMenuTextSize * height / 720.0f, 16.0f, kMenuTextSize));
+        for (const auto& entry : colors) ImGui::PushStyleColor(entry.index, entry.color);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.0f, px(1.0f)));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.0f, px(1.0f)));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(9), px(5)));
+    }
+
+    ~MenuStyle() {
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(static_cast<int>(std::size(colors)));
+        ImGui::PopFont();
+    }
+
+private:
+    struct Entry { ImGuiCol index; ImVec4 color; };
+    static constexpr Entry colors[] = {
+        {ImGuiCol_Text, menu_color(0xf4ead2)},
+        {ImGuiCol_TextDisabled, menu_color(0xbac9cd)},
+        {ImGuiCol_WindowBg, menu_color(0x142b39, 0.98f)},
+        {ImGuiCol_PopupBg, menu_color(0x162f3c)},
+        {ImGuiCol_Border, menu_color(0x657f8a)},
+        {ImGuiCol_FrameBg, menu_color(0x203f50)},
+        {ImGuiCol_FrameBgHovered, menu_color(0x2e5364)},
+        {ImGuiCol_FrameBgActive, menu_color(0x375f70)},
+        {ImGuiCol_Button, menu_color(0x284b5d)},
+        {ImGuiCol_ButtonHovered, menu_color(0x395e70)},
+        {ImGuiCol_ButtonActive, menu_color(0x456e7d)},
+        {ImGuiCol_Header, menu_color(0x274756)},
+        {ImGuiCol_HeaderHovered, menu_color(0x375d69)},
+        {ImGuiCol_HeaderActive, menu_color(0x456e7d)},
+        {ImGuiCol_Tab, menu_color(0x203c4c)},
+        {ImGuiCol_TabHovered, menu_color(0x375d69)},
+        {ImGuiCol_TabSelected, menu_color(0x345568)},
+        {ImGuiCol_TabSelectedOverline, kAccent},
+        {ImGuiCol_TabDimmed, menu_color(0x1e3a49)},
+        {ImGuiCol_TabDimmedSelected, menu_color(0x2c4b5a)},
+        {ImGuiCol_TabDimmedSelectedOverline, menu_color(0xb59c68)},
+        {ImGuiCol_Separator, menu_color(0x536f7a)},
+        {ImGuiCol_CheckMark, kAccent},
+        {ImGuiCol_SliderGrab, menu_color(0xc9ab70)},
+        {ImGuiCol_SliderGrabActive, kAccent},
+        {ImGuiCol_NavCursor, kAccent},
+        {ImGuiCol_TextSelectedBg, menu_color(0x436d7d, 0.9f)},
+        {ImGuiCol_ScrollbarBg, menu_color(0x132936)},
+        {ImGuiCol_ScrollbarGrab, menu_color(0x496773)},
+        {ImGuiCol_ScrollbarGrabHovered, menu_color(0x587a87)},
+        {ImGuiCol_ScrollbarGrabActive, menu_color(0x728e96)},
+    };
+};
 
 void notify(Menu& m, const std::string& text, bool err = false) {
     m.notice = tr(text.c_str());
@@ -318,10 +380,13 @@ void row(Menu& m, const char* label, When when, const char* help) {
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(tr(label));
+    const char* text = tr(label);
+    const float label_width = ImGui::GetContentRegionAvail().x;
+    nxrt::gfx::text_wrapped("%s", text);
     if (when == When::Restart) {
-        ImGui::SameLine();
-        ImGui::TextColored(kRestartTag, "%s", tr("restart"));
+        const char* restart = tr("restart");
+        if (ImGui::CalcTextSize(text).x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(restart).x <= label_width) ImGui::SameLine();
+        ImGui::TextColored(kRestartTag, "%s", restart);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Applies on restart: the game reads this once, when it starts."));
     }
     ImGui::TableSetColumnIndex(1);
@@ -1804,10 +1869,66 @@ std::string pending_list(Menu& m) {
     return s;
 }
 
+// Only the overlay opening requested by the System menu may show this prompt.
+std::atomic<uint64_t> g_quit_opening{0};
+
+void draw_quit_prompt(gfx::Overlay& ov, uint64_t opening) {
+    static uint64_t last_opening = 0;
+    static bool can_confirm = false;
+    const bool opened = opening != last_opening;
+    last_opening = opening;
+    if (opened) can_confirm = false;
+    if (!opened && !ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) && !ImGui::IsKeyDown(ImGuiKey_Enter) &&
+        !ImGui::IsKeyDown(ImGuiKey_KeypadEnter) && !ImGui::IsKeyDown(ImGuiKey_Space) && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        can_confirm = true;
+    }
+    if (!opened && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        ov.request_hide();
+        return;
+    }
+
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), display, kMenuScrim);
+    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(px(580), display.x * 0.9f), 0), ImGuiCond_Always);
+    if (opened) ImGui::SetNextWindowFocus();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(24), px(20)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(10));
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
+    if (ImGui::Begin("##fefw_system_quit", nullptr, flags)) {
+        ImGui::TextColored(kAccent, "%s", tr("Quit the game?"));
+        nxrt::gfx::text_wrapped("%s", tr("Progress since your last save will be lost."));
+        ImGui::Spacing();
+        if (opened) ImGui::SetKeyboardFocusHere();
+        if (ImGui::Button(tr("Cancel"))) ov.request_hide();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!can_confirm);
+        if (ImGui::Button(tr("Quit game"))) play::request_menu_exit();
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
 }  // namespace
+
+bool menu_ask_quit() {
+    const uint64_t opening = play::open_settings_menu();
+    if (!opening) return false;
+    g_quit_opening.store(opening);
+    return true;
+}
 
 // ---- the window -------------------------------------------------------------------------------------------------------------------------
 void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
+    const MenuStyle style(ov);
+    const uint64_t opening = ov.opening_id();
+    if (opening && opening == g_quit_opening.load()) {
+        draw_quit_prompt(ov, opening);
+        return;
+    }
     Menu& m = menu();
     if (!m.loaded) {
         m.boot = host.settings();
@@ -1840,9 +1961,9 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     }
 
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), disp, IM_COL32(0, 0, 0, 130));
-    const float w = std::min(disp.x - px(32), std::max(px(720), std::min(px(1180), disp.x * 0.86f)));
-    const float h = std::min(disp.y - px(32), std::max(px(480), std::min(px(860), disp.y * 0.88f)));
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), disp, kMenuScrim);
+    const float w = std::min(px(1440), disp.x * 0.92f);
+    const float h = std::min(px(930), disp.y * 0.92f);
     ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
     if (opened) ImGui::SetNextWindowFocus();
@@ -1856,17 +1977,19 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
         ImGui::SameLine();
         ImGui::TextDisabled(" %s", tr("settings"));
         const char* hint = tr("L / R tabs   A select   B close");
-        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(hint).x);
-        ImGui::TextDisabled("%s", hint);
+        const float hint_width = ImGui::CalcTextSize(hint).x;
+        const ImGuiStyle& imgui_style = ImGui::GetStyle();
+        const float hint_x = ImGui::GetWindowWidth() - imgui_style.WindowPadding.x - hint_width;
+        const float heading_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        if (hint_x >= heading_end + imgui_style.ItemSpacing.x) ImGui::SameLine(hint_x);
+        nxrt::gfx::text_wrapped_disabled("%s", hint);
 
         m.help.clear();
-        const float help_h = ImGui::GetTextLineHeightWithSpacing() * 2.2f;
-        const float bottom = help_h + ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 3;
-        if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons | ImGuiTabBarFlags_FittingPolicyShrink)) {
+        const float bottom = ImGui::GetTextLineHeightWithSpacing() * 3 + ImGui::GetFrameHeightWithSpacing() + imgui_style.ItemSpacing.y * 2;
+        if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
             for (int t = 0; t < tabs; ++t) {
-                char label[48];
-                std::snprintf(label, sizeof label, "  %s  ###tab%d", tr(kTabNames[t]), t);
-                if (!ImGui::BeginTabItem(label, nullptr, m.tab_request == t ? ImGuiTabItemFlags_SetSelected : 0)) continue;
+                const std::string label = std::string(tr(kTabNames[t])) + "###tab" + std::to_string(t);
+                if (!ImGui::BeginTabItem(label.c_str(), nullptr, m.tab_request == t ? ImGuiTabItemFlags_SetSelected : 0)) continue;
                 m.tab = t;
                 ImGui::BeginChild("##page", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
                 ImGui::PushItemWidth(-FLT_MIN);
@@ -1888,43 +2011,44 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
             ImGui::EndTabBar();
         }
 
-        // bottom: the row's description, the notice or what waits for a restart, Close
+        // The text gets a separate area so a long notice or settings path cannot cover the buttons.
         ImGui::Separator();
-        ImGui::PushTextWrapPos(0.f);
-        if (!m.help.empty()) nxrt::gfx::text_wrapped("%s", tr(m.help.c_str()));
-        else nxrt::gfx::text_wrapped_disabled("%s", tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again."));
-        ImGui::PopTextWrapPos();
-        ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - ImGui::GetFrameHeight());
-        const std::string waits = pending_list(m);
-        if (!m.notice.empty() && ImGui::GetTime() < m.notice_until) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(m.notice_err ? kRed : kGreen, "%s", m.notice.c_str());
-        } else if (!waits.empty()) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(kOrange, tr("Restart the game to apply: %s"), waits.c_str());
-        } else if (m.tab == kTabMods) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", tr("Each mod decides whether its settings are saved."));
-        } else {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled(tr("Saved to %s and %s"), config_file_path().c_str(), host.settings_path().c_str());
+        if (ImGui::BeginChild("##footer_text", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_None, ImGuiWindowFlags_NoNav)) {
+            if (!m.help.empty()) nxrt::gfx::text_wrapped("%s", tr(m.help.c_str()));
+            else nxrt::gfx::text_wrapped_disabled("%s", tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again."));
+            const std::string waits = pending_list(m);
+            if (!m.notice.empty() && ImGui::GetTime() < m.notice_until) {
+                ImGui::PushStyleColor(ImGuiCol_Text, m.notice_err ? kRed : kGreen);
+                nxrt::gfx::text_wrapped("%s", m.notice.c_str());
+                ImGui::PopStyleColor();
+            } else if (!waits.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, kOrange);
+                nxrt::gfx::text_wrapped(tr("Restart the game to apply: %s"), waits.c_str());
+                ImGui::PopStyleColor();
+            } else if (m.tab == kTabMods) {
+                nxrt::gfx::text_wrapped_disabled("%s", tr("Each mod decides whether its settings are saved."));
+            } else {
+                nxrt::gfx::text_wrapped_disabled(tr("Saved to %s and %s"), config_file_path().c_str(), host.settings_path().c_str());
+            }
         }
+        ImGui::EndChild();
         const char* close = tr("Close");
-        const float bw = ImGui::CalcTextSize(close).x + ImGui::GetStyle().FramePadding.x * 6;
+        const float bw = ImGui::CalcTextSize(close).x + imgui_style.FramePadding.x * 4;
         // Quit game (#72): the same exit as the window's close button (settings saved, caches flushed, exit code 0). Two clicks, so a
         // slip on the way to Close does not end the session.
         static double quit_armed_until = 0;
         const bool quit_armed = ImGui::GetTime() < quit_armed_until;
         const char* quit_ask = tr("Click again to quit");
         const char* quit_idle = tr("Quit game");
-        const float qw = std::max(ImGui::CalcTextSize(quit_ask).x, ImGui::CalcTextSize(quit_idle).x) + ImGui::GetStyle().FramePadding.x * 6;
-        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw - ImGui::GetStyle().ItemSpacing.x - qw);
+        const float qw = std::max(ImGui::CalcTextSize(quit_ask).x, ImGui::CalcTextSize(quit_idle).x) + imgui_style.FramePadding.x * 4;
+        const float space = ImGui::GetContentRegionAvail().x - bw - imgui_style.ItemSpacing.x - qw;
+        if (space > 0.0f) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + space);
         const std::string quit_label = std::string(quit_armed ? quit_ask : quit_idle) + "###fefw_quit";
         if (ImGui::Button(quit_label.c_str(), ImVec2(qw, 0))) {
             if (quit_armed) play::exit_process(0, "pass", "quit from the F1 menu");
             quit_armed_until = ImGui::GetTime() + 4.0;
         }
-        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw);
+        ImGui::SameLine();
         if (ImGui::Button(close, ImVec2(bw, 0))) ov.request_hide();
     }
     ImGui::End();

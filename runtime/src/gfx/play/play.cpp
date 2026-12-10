@@ -299,6 +299,7 @@ struct G {
     // counters
     std::atomic<uint64_t> frames{0}, pi_calls{0}, aim_frames{0}, events{0}, counts{0};
     std::atomic<bool> thread_mismatch{false};
+    std::atomic<bool> menu_exit_requested{false};
 };
 
 SelfTestHost* selftest_host();      // defined after the settings page host
@@ -885,6 +886,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         }
     };
     apply_pending_settings(now);
+    if (st.menu_exit_requested.exchange(false)) quit_now("quit from the System menu");
 
     apply_unfocused_mute();
 
@@ -1017,6 +1019,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
                 platform::set_cursor_visible(true);
             }
             apply_pending_settings(pnow);
+            if (st.menu_exit_requested.exchange(false)) quit_now("quit from the System menu");
             input::Event pbuf[64];
             for (;;) {
                 const size_t got = input::queue_drain(pbuf, 64);
@@ -1555,6 +1558,7 @@ bool start(const StartOptions& opt) {
         NXLOG_I(kTag, "selftest script: %s", script.c_str());
     }
 
+    const GamePlay* gp = game_play();
     if (st.renderer) {
         st.limiter.set_pre_frame_hook(&pre_frame, nullptr);
         if (!st.renderer->headless()) st.renderer->set_present_mode(present_mode_for(st.settings.display));
@@ -1566,12 +1570,13 @@ bool start(const StartOptions& opt) {
             oc.renderer = opt.renderer;
             oc.limiter = &st.limiter;
             oc.has_window = st.window;
+            oc.proportional_menu_font = gp && gp->proportional_menu_font;
             std::string err;
             st.overlay = gfx::Overlay::create(oc, &err);
             if (!st.overlay) {
                 NXLOG_W(kTag, "no overlay: %s", err.c_str());
             } else {
-                if (const GamePlay* gp = game_play(); gp && gp->settings_menu) {   // the game's own menu (GamePlay::settings_menu)
+                if (gp && gp->settings_menu) {   // the game's own menu (GamePlay::settings_menu)
                     gfx::Overlay* ov = st.overlay.get();
                     st.overlay->set_menu([gp, ov] { gp->settings_menu(g_host, *ov); });
                 } else {
@@ -1599,7 +1604,6 @@ bool start(const StartOptions& opt) {
     const bool no_windowed = platform::allowed_mode(platform::FullscreenMode::Windowed) != platform::FullscreenMode::Windowed;
     if (st.window && (st.settings.display.window_mode != "windowed" || no_windowed)) set_window_mode(st.settings.display.window_mode);
 
-    const GamePlay* gp = game_play();
     {   // display options: the internal resolution comes from the window as it is now (after the window mode change above)
         int ww = 0, wh = 0;                    // no window (headless, test runs): the configured window size, not a made-up one
         if (st.window) platform::pixel_size(&ww, &wh);
@@ -1641,8 +1645,23 @@ void stop() {
         st.dirty = false;
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
+    st.menu_exit_requested.store(false);
     st.started = false;
 }
+
+bool settings_menu_available() {
+    const G& st = g();
+    return st.window && st.overlay;
+}
+
+uint64_t open_settings_menu() {
+    if (!settings_menu_available()) return 0;
+    gfx::Overlay& overlay = *g().overlay;
+    overlay.set_visible(true);
+    return overlay.opening_id();
+}
+
+void request_menu_exit() { g().menu_exit_requested.store(true); }
 
 Stats stats() {
     G& st = g();

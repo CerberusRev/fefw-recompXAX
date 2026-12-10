@@ -53,6 +53,7 @@ NXTEST(l_and_r_walk_every_tab) {
     Overlay::Context oc;
     oc.device = dev.get();
     oc.renderer = rend.get();
+    oc.proportional_menu_font = true;
     const auto overlay = Overlay::create(oc);
     REQUIRE(overlay != nullptr);
     overlay->install_on_renderer();
@@ -60,14 +61,21 @@ NXTEST(l_and_r_walk_every_tab) {
     FakeHost host;
     std::string tab;        // the open tab's label, as the last frame drew it
     bool active = false;    // a control is active (held, or being typed into)
+    float font_size = 0.0f;
+    bool menu_fits = false;
     Overlay& o = *overlay;
     o.set_menu([&] {
         nxrt::games::fefw::settings_menu(host, o);
         tab.clear();
-        if (ImGuiWindow* w = ImGui::FindWindowByName("##fefw_menu"))
+        if (ImGuiWindow* w = ImGui::FindWindowByName("##fefw_menu")) {
+            font_size = w->FontRefSize;
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            menu_fits = w->Pos.x >= 0.0f && w->Pos.y >= 0.0f && w->Pos.x + w->Size.x <= display.x &&
+                        w->Pos.y + w->Size.y <= display.y && w->ScrollMax.y <= 1.0f;
             if (ImGuiTabBar* bar = ImGui::TabBarFindByID(w->GetID("##tabs")))
                 for (int i = 0; i < bar->Tabs.Size; ++i)
                     if (bar->Tabs[i].ID == bar->SelectedTabId) tab = ImGui::TabBarGetTabName(bar, &bar->Tabs[i]);
+        }
         active = ImGui::IsAnyItemActive();
     });
     const auto frames = [&](int n) {
@@ -87,6 +95,8 @@ NXTEST(l_and_r_walk_every_tab) {
     o.set_menu_pad(0, 0, 0);
     frames(6);
     REQUIRE(!tab.empty());
+    CHECK(font_size >= 22.0f);
+    CHECK(menu_fits);
 
     std::set<std::string> seen = {tab};
     int tabs = 1;
@@ -121,4 +131,9 @@ NXTEST(l_and_r_walk_every_tab) {
         if (tab == before) break;
     }
     CHECK(tab == first);
+
+    REQUIRE(rend->resize_headless(1920, 1080));
+    frames(6);
+    CHECK(font_size >= 22.0f);
+    CHECK(menu_fits);
 }

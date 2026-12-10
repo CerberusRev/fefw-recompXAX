@@ -15,6 +15,8 @@
 #include "nxrt/gfx.h"
 #include "nxrt/input.h"
 
+struct ImFont;
+
 namespace nxrt::gfx {
 
 // Background shader work (S24). The threads that compile pipeline parts publish how many jobs are waiting or running; while there are some
@@ -29,6 +31,7 @@ public:
         Renderer* renderer = nullptr;
         FrameLimiter* limiter = nullptr;     // optional: shows and sets the frame cap
         bool has_window = true;              // false: no window controls (headless)
+        bool proportional_menu_font = false;
     };
     static std::unique_ptr<Overlay> create(const Context& ctx, std::string* error = nullptr);
     ~Overlay();
@@ -40,6 +43,8 @@ public:
 
     void set_visible(bool v);
     bool visible() const;
+    uint64_t opening_id() const;   // advances each time the menu becomes visible
+    ImFont* menu_font() const;     // nullptr uses the overlay's default face
     void toggle();
     int toggle_scancode() const;             // SDL scancode of the toggle key
     void set_toggle_scancode(int sc);

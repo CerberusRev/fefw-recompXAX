@@ -283,9 +283,11 @@ struct Overlay::Impl {
     Context ctx;
     ImGuiContext* imgui = nullptr;
     ImGuiStyle base_style;            // the style at scale 1; style = base_style scaled by ui_scale (update_scale)
+    ImFont* menu_font = nullptr;
     float ui_scale = 0.f;             // 0: not applied yet
     bool backend_ready = false;
     std::atomic<bool> visible{false};
+    std::atomic<uint64_t> opening_id{0};
     std::mutex mu;                    // guards the ImGui context: events arrive on the game's main thread, drawing happens on the presenting thread
     int toggle_sc = SDL_SCANCODE_F1;
     int trace_sc = SDL_SCANCODE_UNKNOWN;   // [gfx] trace_key: trace the next frame (draws, shaders, targets) into the log
@@ -613,7 +615,8 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                     if (exists(c)) { chosen = c; break; }
             }
         }
-        if (!chosen.empty() && io.Fonts->AddFontFromFileTTF(chosen.c_str(), 0.0f))
+        const bool loaded_ui_font = !chosen.empty() && io.Fonts->AddFontFromFileTTF(chosen.c_str(), 0.0f);
+        if (loaded_ui_font)
             NXLOG_I(kTag, "UI font: %s (menu language %s)", chosen.c_str(), lang.empty() ? "en" : lang.c_str());
         else {
             if (wants_cjk) NXLOG_W(kTag, "no CJK font found ([gfx] ui_font '%s'): using the built-in default", font.c_str());
@@ -640,6 +643,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             merge.MergeMode = true;
             if (io.Fonts->AddFontFromFileTTF(c.c_str(), 0.0f, &merge)) {
                 NXLOG_I(kTag, "UI font for Arabic and Hebrew: %s", c.c_str());
+                if (ctx.proportional_menu_font && !loaded_ui_font) s.menu_font = io.Fonts->AddFontFromFileTTF(c.c_str(), 0.0f);
                 break;
             }
         }
@@ -695,6 +699,7 @@ Overlay::~Overlay() {
 void Overlay::set_visible(bool v) {
     Impl& s = *impl_;
     if (s.visible == v) return;
+    if (v) s.opening_id.fetch_add(1, std::memory_order_relaxed);
     s.visible = v;
     if (v) {
         s.restore_relative = platform::has_window() && platform::relative_mouse();
@@ -717,6 +722,8 @@ void Overlay::set_visible(bool v) {
 }
 
 bool Overlay::visible() const { return impl_->visible; }
+uint64_t Overlay::opening_id() const { return impl_->opening_id.load(std::memory_order_relaxed); }
+ImFont* Overlay::menu_font() const { return impl_->menu_font; }
 void Overlay::toggle() { set_visible(!impl_->visible); }
 int Overlay::toggle_scancode() const { return impl_->toggle_sc; }
 void Overlay::set_toggle_scancode(int sc) { impl_->toggle_sc = sc; }

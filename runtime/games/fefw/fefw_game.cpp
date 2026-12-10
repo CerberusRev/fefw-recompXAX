@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "play_display.h"
+#include "nxrt/play.h"
 #include "play_game.h"
 #include "play_types.h"
 
@@ -96,14 +97,17 @@ void install_all(uint64_t base, play::GameHost* host, const play::Settings& s) {
     play_install(base, host, s);
     mouse_install(base);
     prompts_install(host);
+    if (play::settings_menu_available()) sysmenu_install(base);
 }
 void remove_all() {
+    sysmenu_remove();
     prompts_remove();
     play_remove();
 }
 void frame_all(bool, double, play::GameFrame*) {
     prompts_frame();
     mouse_frame();
+    sysmenu_frame();
 }
 
 // The picture's shape for play mode's pointer geometry (window <-> picture, the Joy-Con 2 mouse's pointer hand-over): the output when it
@@ -124,6 +128,7 @@ const play::GamePlay& game_play() {
         p.remove = &remove_all;
         p.frame = &frame_all;
         p.settings_menu = &settings_menu;
+        p.proportional_menu_font = true;
         p.display_live = &display_live;   // fefw_menu.cpp: the F1 menu in place of the base settings page
         return p;
     }();

@@ -52,6 +52,9 @@ struct StartOptions {
 };
 bool start(const StartOptions& opt);        // after nxrt::init, the renderer and the NVN back end; installs the hid input source and the hooks
 void stop();                                // saves changed settings, removes the hooks and the input source
+bool settings_menu_available();             // windowed play with an overlay
+uint64_t open_settings_menu();               // on the game thread, returns the opening ID or 0 if unavailable
+void request_menu_exit();                    // after confirmation, finish the session on the game thread
 
 // Counters for the tests and the log.
 struct Stats {

@@ -66,6 +66,12 @@ const char* frame_group_name(int g);
 
 // fefw_menu.cpp: the F1 menu (GamePlay::settings_menu)
 void settings_menu(play::UiHost& host, gfx::Overlay& overlay);
+bool menu_ask_quit();    // open the overlay with the System menu's confirmation
+
+// fefw_sysmenu.cpp: additions to the game's + > System menu
+void sysmenu_install(uint64_t base);
+void sysmenu_remove();
+void sysmenu_frame();
 
 // fefw_res.cpp: [fefw] output / render_ratio / render / shadow_size / quality (the render configs, notes/resolution.md)
 void res_install(uint64_t base);

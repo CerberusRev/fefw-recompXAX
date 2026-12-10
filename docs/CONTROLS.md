@@ -21,8 +21,11 @@ key and they show keys, touch the controller and they show its buttons. The keyb
 | V / B | Left / right stick click | |
 
 The movement keys push the stick all the way. **F1** (settings), **F2** (frame rate counter) and **Alt+Enter** (full screen) are
-the runtime's own keys. **F1 > Controls** lists the keys as they are now. To leave the game cleanly, use **Quit game** at the
-bottom of the F1 menu (click it twice) or close the window (**Alt+F4**): both save the settings and end the game normally.
+the runtime's own keys. **F1 > Controls** lists the keys as they are now.
+
+Open **+ > System > Recomp Options** to reach the runtime settings with a controller. To exit, choose **+ > System > Quit Game**
+and confirm. The runtime saves its settings and flushes the pipeline cache. Save your game before quitting to keep your progress.
+You can also use **Quit game** at the bottom of the F1 menu (activate it twice) or close the window (**Alt+F4**).
 
 To change a key, close the game and edit `[bindings.all]` in `controls.ini` in the run folder (the game creates it on its first
 start). Each line is `key = action`:
