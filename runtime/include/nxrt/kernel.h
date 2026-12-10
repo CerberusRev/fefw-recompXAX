@@ -111,6 +111,7 @@ struct KThread : KObject {
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
+    bool sleeping = false;
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;

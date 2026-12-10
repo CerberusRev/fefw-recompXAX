@@ -35,18 +35,28 @@ bool g_done = false;
 SchedInfo g_info;
 HANDLE g_slot_mutex = nullptr;
 
+struct PhysCore { int eff; uint64_t mask; };
+
+int lowest_bit(uint64_t m) {
+    for (int b = 0; b < 64; b++)
+        if (m >> b & 1) return b;
+    return 0;
+}
+
+std::string lower_str(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
-// as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
-// efficiency core while a performance core is free. Empty when the system call fails.
-std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
-    std::vector<uint64_t> out;
+// as its EfficiencyClass paired with the mask of ONE hardware thread of the core (or all hardware threads when `full` is true). Empty when the call fails.
+std::vector<PhysCore> phys_cores_fastest_first(uint64_t proc, bool full = false) {
+    std::vector<PhysCore> cores;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (!len) return out;
+    if (!len) return cores;
     std::vector<uint8_t> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return out;
-    struct C { int eff; uint64_t first; };
-    std::vector<C> cores;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return cores;
     for (DWORD off = 0; off < len;) {
         auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
         if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
@@ -55,9 +65,35 @@ std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
         }
         off += e->Size;
     }
-    std::stable_sort(cores.begin(), cores.end(), [](const C& a, const C& b) { return a.eff > b.eff || (a.eff == b.eff && (a.first & (~a.first + 1)) < (b.first & (~b.first + 1))); });
-    for (const C& c : cores) out.push_back(c.first);
+    std::stable_sort(cores.begin(), cores.end(), [](const PhysCore& a, const PhysCore& b) {
+        const uint64_t la = a.mask & (~a.mask + 1), lb = b.mask & (~b.mask + 1);
+        return a.eff > b.eff || (a.eff == b.eff && la < lb);
+    });
+    return cores;
+}
+
+std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
+    const std::vector<PhysCore> pc = phys_cores_fastest_first(proc, full);
+    std::vector<uint64_t> out;
+    out.reserve(pc.size());
+    for (const PhysCore& c : pc) out.push_back(c.mask);
     return out;
+}
+
+bool cores_are_hybrid(const std::vector<PhysCore>& c) {
+    return c.size() >= 2 && c.front().eff > c.back().eff;
+}
+
+// Assigns `host_masks[0..k-1]` from `picked`: highest EfficiencyClass first (performance cores before efficiency cores on hybrid CPUs),
+// breaking ties from highest processor index down so homogeneous CPUs match the legacy top-down order.
+int assign_host_masks(std::vector<PhysCore> picked, int nc) {
+    std::stable_sort(picked.begin(), picked.end(), [](const PhysCore& a, const PhysCore& b) {
+        if (a.eff != b.eff) return a.eff > b.eff;
+        return lowest_bit(a.mask) > lowest_bit(b.mask);
+    });
+    const int k = std::min(nc, static_cast<int>(picked.size()));
+    for (int i = 0; i < k; ++i) g_info.host_masks[i] = picked[i].mask;
+    return k;
 }
 
 // The processors of the physical core that holds processor 0 of group 0 (processor 0 and its SMT siblings). 1 when the call fails.
@@ -75,12 +111,6 @@ uint64_t cpu0_core_mask() {
         off += e->Size;
     }
     return 1;
-}
-
-int lowest_bit(uint64_t m) {
-    for (int b = 0; b < 64; b++)
-        if (m >> b & 1) return b;
-    return 0;
 }
 
 // Slot k = the n fastest cores not taken by a lower slot (a named mutex per slot, held while the process lives). Slots of 3 and of 6
@@ -136,27 +166,29 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
 // The free core nearest to main's is taken (on a Ryzen 3700X: core 7 next to main's core 6, the same CCX, so the command lists main writes stay
 // in the L3 the render thread reads). Both leave the guest pool; the placer moves the runtime's and the driver's host threads off them too.
 void apply_reserve() {
-    std::string how = config_get_str("sched", "render_place", "off");
-    for (char& ch : how) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (how != "reserve" || !g_info.active || !g_info.soft) return;
-    const std::vector<uint64_t> full = cores_fastest_first(g_info.pool, true);   // physical cores of the pool, all their hardware threads
+    if (lower_str(config_get_str("sched", "render_place", "off")) != "reserve" || !g_info.active || !g_info.soft) return;
+    const std::vector<PhysCore> full = phys_cores_fastest_first(g_info.pool, true);   // physical cores of the pool, all their hardware threads
     uint64_t used = 0;
     for (int i = 0; i < g_info.cores; ++i) used |= g_info.host_masks[i];
     const int main_p = lowest_bit(g_info.host_masks[0]);
     uint64_t best = 0;
-    int best_dist = 1 << 30;
-    for (uint64_t c : full) {
-        if (c & used) continue;
-        const int d = std::abs(lowest_bit(c) - main_p);
-        if (d < best_dist) best_dist = d, best = c;
+    int best_eff = -1, best_dist = 1 << 30;
+    for (const PhysCore& c : full) {
+        if (c.mask & used) continue;
+        const int d = std::abs(lowest_bit(c.mask) - main_p);
+        if (!best || c.eff > best_eff || (c.eff == best_eff && d < best_dist)) {
+            best = c.mask;
+            best_eff = c.eff;
+            best_dist = d;
+        }
     }
     if (!best) {
         NXLOG_W("sched", "[sched] render_place = reserve: no free physical core left beside the console cores; render thread placement as `apart`");
         return;
     }
     uint64_t main_sib = 0;
-    for (uint64_t c : full)
-        if (c & g_info.host_masks[0]) main_sib = c & ~g_info.host_masks[0];
+    for (const PhysCore& c : full)
+        if (c.mask & g_info.host_masks[0]) main_sib = c.mask & ~g_info.host_masks[0];
     g_info.render_core = best;
     g_info.reserved = best | main_sib;
     g_info.pool &= ~g_info.reserved;
@@ -176,6 +208,23 @@ void log_model() {
                 m.c_str(), g_info.cores - 1, (unsigned long long)g_info.pool, __builtin_popcountll(g_info.pool));
     else
         NXLOG_I("sched", "console core model ON, affinity strict: host masks%s for cores 0..%d", m.c_str(), g_info.cores - 1);
+}
+
+// Places cores 0..P-1 on distinct physical cores (highest EfficiencyClass first) and cores P..nc-1 on their SMT siblings starting from
+// the last physical core (core P-1, lightly loaded) back toward core 0 (main), so main's sibling stays free whenever possible.
+void assign_with_smt_siblings(const std::vector<PhysCore>& pcores, uint64_t usable, int nc) {
+    const std::vector<uint64_t> full = cores_fastest_first(usable, true);
+    const int P = assign_host_masks(pcores, static_cast<int>(pcores.size()));
+    for (int i = P; i < nc; i++) {
+        const uint64_t first = g_info.host_masks[P - 1 - (i - P) % P];
+        uint64_t sib = first;
+        for (uint64_t f : full)
+            if (f & first) { const uint64_t rest = f & ~first; if (rest) sib = rest & (~rest + 1); }
+        g_info.host_masks[i] = sib;
+    }
+    g_info.active = true;
+    NXLOG_I("sched", "[sched] app_cores = %d on %d physical cores: cores %d..%d have SMT siblings as ideal processors", nc, P, P, nc - 1);
+    log_model();
 }
 
 void init_locked() {
@@ -207,39 +256,37 @@ void init_locked() {
     }
     g_info.pool = usable;                       // soft: every guest thread's affinity; strict: the widened affinity of a starvation boost
     if (cpus.empty()) {
-        bool top = config_get_str("sched", "pick", "auto") == "top";
+        const bool top = config_get_str("sched", "pick", "auto") == "top";
+        const bool want_reserve = lower_str(config_get_str("sched", "render_place", "off")) == "reserve" && g_info.soft;
+        const std::vector<PhysCore> pcores = top ? std::vector<PhysCore>{} : phys_cores_fastest_first(usable);
         uint64_t chosen = 0;
         if (!top) {
-            const std::vector<uint64_t> cores = cores_fastest_first(usable);
-            if (cores.size() >= static_cast<size_t>(nc)) chosen = take_core_slot(cores, static_cast<size_t>(nc), &slot);
-            else if (g_info.soft && cores.size() >= 2 && nc <= static_cast<int>(2 * cores.size())) {
-                // [sched] app_cores above the physical cores: cores 0..P-1 take the first hardware thread of each physical core as before
-                // (core 0 the highest), cores P.. the SMT siblings, starting with the sibling of the last core's processor (core P-1: the
-                // console's system-side core, lightly loaded) and ending with main's (core 0). Ideal processors only: the affinity is the pool.
-                const std::vector<uint64_t> full = cores_fastest_first(usable, true);
-                const int P = static_cast<int>(cores.size());
-                uint64_t firsts = 0;
-                for (uint64_t c : cores) firsts |= c;
-                int k = 0;
-                for (int b = 63; b >= 0 && k < P; b--)
-                    if (firsts >> b & 1) g_info.host_masks[k++] = 1ull << b;
-                for (int i = P; i < nc; i++) {
-                    const uint64_t first = g_info.host_masks[P - 1 - (i - P) % P];
-                    uint64_t sib = first;
-                    for (uint64_t f : full)
-                        if (f & first) { const uint64_t rest = f & ~first; if (rest) sib = rest & (~rest + 1); }
-                    g_info.host_masks[i] = sib;
+            if (pcores.size() >= static_cast<size_t>(nc)) {
+                bool skipped_for_render = false;
+                if (want_reserve && cores_are_hybrid(pcores) && pcores.size() >= static_cast<size_t>(nc) + 1) {
+                    const int top_eff = pcores.front().eff;
+                    size_t p_count = 0;
+                    for (const PhysCore& c : pcores)
+                        if (c.eff == top_eff) ++p_count;
+                    // On hybrid CPUs whose performance cores do not exceed nc (e.g. 2 usable P-cores + 5 E-cores for 6 console cores),
+                    // hold one P-core out of the console slot so apply_reserve() gives it exclusively to the render thread while main keeps a P-core.
+                    skipped_for_render = (p_count >= 2 && p_count <= static_cast<size_t>(nc));
                 }
-                g_info.active = true;
-                NXLOG_I("sched", "[sched] app_cores = %d on %d physical cores: cores %d..%d have SMT siblings as ideal processors", nc, P, P, nc - 1);
-                log_model();
+                std::vector<uint64_t> slot_masks;
+                slot_masks.reserve(pcores.size());
+                for (size_t i = skipped_for_render ? 1 : 0; i < pcores.size(); ++i) slot_masks.push_back(pcores[i].mask);
+                chosen = take_core_slot(slot_masks, static_cast<size_t>(nc), &slot);
+            } else if (g_info.soft && pcores.size() >= 2 && nc <= static_cast<int>(2 * pcores.size())) {
+                assign_with_smt_siblings(pcores, usable, nc);
                 return;
             }
         }
         if (chosen) {
-            int k = 0;
-            for (int b = 63; b >= 0 && k < nc; b--)
-                if (chosen >> b & 1) g_info.host_masks[k++] = 1ull << b;
+            std::vector<PhysCore> picked;
+            picked.reserve(nc);
+            for (const PhysCore& c : pcores)
+                if (chosen & c.mask) picked.push_back(c);
+            const int k = assign_host_masks(std::move(picked), nc);
             g_info.slot = slot;
             g_info.active = k == nc;
             apply_reserve();
@@ -247,6 +294,21 @@ void init_locked() {
             return;
         }
         usable = take_slot(usable, &slot);
+    } else {
+        const std::vector<PhysCore> pcores = phys_cores_fastest_first(usable);
+        if (pcores.size() >= static_cast<size_t>(nc)) {
+            assign_host_masks(pcores, nc);
+            g_info.slot = slot;
+            g_info.active = true;
+            apply_reserve();
+            log_model();
+            return;
+        }
+        if (g_info.soft && pcores.size() >= 2 && nc <= static_cast<int>(2 * pcores.size())) {
+            assign_with_smt_siblings(pcores, usable, nc);
+            g_info.slot = slot;
+            return;
+        }
     }
     int n = 0;
     for (int b = 63; b >= 0 && n < nc; b--)     // from the top, every second processor: not two hardware threads of one core

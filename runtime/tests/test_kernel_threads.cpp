@@ -848,6 +848,124 @@ NXTEST(config_switch_console_cores) {
     end_case();
 }
 
+NXTEST(hybrid_core_ordering_and_reserve) {
+    begin();
+    auto eff_of_mask = [](uint64_t m) -> int {
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (!len) return -1;
+        std::vector<uint8_t> buf(len);
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return -1;
+        for (DWORD off = 0; off < len;) {
+            auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0 &&
+                (static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & m))
+                return e->Processor.EfficiencyClass;
+            off += e->Size;
+        }
+        return -1;
+    };
+    auto max_eff_in = [&](uint64_t mask, int* top_core_count) -> int {
+        int best = -1, count = 0;
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (!len) return -1;
+        std::vector<uint8_t> buf(len);
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return -1;
+        for (DWORD off = 0; off < len;) {
+            auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0 &&
+                (static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & mask)) {
+                const int eff = e->Processor.EfficiencyClass;
+                if (eff > best) { best = eff; count = 1; }
+                else if (eff == best) { ++count; }
+            }
+            off += e->Size;
+        }
+        if (top_core_count) *top_core_count = count;
+        return best;
+    };
+
+    nxrt::config_set("sched", "affinity", "soft");
+    nxrt::config_set("sched", "render_place", "off");
+    k::sched_reset_for_tests();
+    const k::SchedInfo base = k::sched_info();
+    if (base.active) {
+        int top_n = 0;
+        const int max_eff = max_eff_in(base.pool, &top_n);
+        if (max_eff >= 0) CHECK_EQ(eff_of_mask(base.host_masks[0]), max_eff);
+    }
+
+    nxrt::config_set("sched", "affinity", "soft");
+    nxrt::config_set("sched", "render_place", "reserve");
+    k::sched_reset_for_tests();
+    const k::SchedInfo res = k::sched_info();
+    if (res.active && res.render_core) {
+        CHECK_EQ(res.pool & res.reserved, 0ull);
+        CHECK_EQ(res.render_core & res.host_masks[0], 0ull);
+        const uint64_t combined = res.pool | res.reserved;
+        int top_n = 0;
+        const int max_eff = max_eff_in(combined, &top_n);
+        if (max_eff >= 0) {
+            CHECK_EQ(eff_of_mask(res.host_masks[0]), max_eff);
+            if (top_n >= 2) CHECK_EQ(eff_of_mask(res.render_core), max_eff);
+        }
+    }
+
+    nxrt::config_clear();
+    k::sched_reset_for_tests();
+    end_case();
+}
+
+NXTEST(host_cpus_physical_cores_first) {
+    begin();
+    DWORD_PTR proc = 0, sys = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<uint64_t> phys_cores;
+    if (len) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+            for (DWORD off = 0; off < len;) {
+                auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
+                    const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & proc;
+                    if (m) phys_cores.push_back(m);
+                }
+                off += e->Size;
+            }
+        }
+    }
+    if (phys_cores.size() >= 5) {
+        uint64_t mask5 = 0;
+        for (size_t i = phys_cores.size() - 5; i < phys_cores.size(); ++i) mask5 |= phys_cores[i];
+        if (__builtin_popcountll(mask5) >= 6) {
+            char hex[32];
+            std::snprintf(hex, sizeof hex, "%llx", static_cast<unsigned long long>(mask5));
+            nxrt::config_set("sched", "affinity", "soft");
+            nxrt::config_set("sched", "app_cores", "6");
+            nxrt::config_set("sched", "host_cpus", hex);
+            k::sched_reset_for_tests();
+            const k::SchedInfo si = k::sched_info();
+            CHECK(si.active);
+            CHECK_EQ(si.cores, 6);
+            auto phys_of = [&](uint64_t bit) -> uint64_t {
+                for (uint64_t c : phys_cores)
+                    if (c & bit) return c;
+                return 0;
+            };
+            // Cores 0..4 must occupy 5 distinct physical cores (core 1 never shares a physical core with main).
+            for (int i = 0; i < 5; ++i)
+                for (int j = i + 1; j < 5; ++j)
+                    CHECK(phys_of(si.host_masks[i]) != phys_of(si.host_masks[j]));
+        }
+    }
+    nxrt::config_clear();
+    k::sched_reset_for_tests();
+    end_case();
+}
+
 // ---- system tick and sleeping ------------------------------------------------------------------------------------------------------------------
 
 NXTEST(system_tick_monotonic_and_rate) {

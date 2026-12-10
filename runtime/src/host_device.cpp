@@ -58,10 +58,11 @@ bool host_board_is_handheld(const char* product_in, const char* family_in) {
     const std::string product = lower_trimmed(product_in ? product_in : "");
     const std::string family = lower_trimmed(family_in ? family_in : "");
     // Steam Deck LCD / OLED, Lenovo Legion Go S (SKU product codes like 83N6, family "Legion Go S 8APU1"),
-    // and ASUS ROG Ally / Ally X (product "ROG Ally X RC72LA_RC72LA", family "ROG Ally").
+    // and ASUS ROG Ally / Ally X / Xbox Ally X (product "ROG Ally X RC72LA_RC72LA" or "ROG Xbox Ally X RC73XA_RC73XA").
     return product == "jupiter" || product == "galileo" ||
            family.rfind("legion go s", 0) == 0 ||
-           product.rfind("rog ally", 0) == 0 || family.rfind("rog ally", 0) == 0;
+           product.rfind("rog ally", 0) == 0 || family.rfind("rog ally", 0) == 0 ||
+           product.rfind("rog xbox ally", 0) == 0 || family.rfind("rog xbox ally", 0) == 0;
 }
 
 bool host_is_handheld() {

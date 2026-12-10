@@ -21,6 +21,7 @@
 #include "kernel_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "nxrt/host_device.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 
@@ -36,11 +37,14 @@ std::vector<KThread*> g_cv_waiters;      // waiting on a process-wide key
 std::vector<KThread*> g_addr_waiters;    // WaitForAddress
 
 struct Guard {
+    bool held = true;
     Guard() {
         if (!g_occ_on) AcquireSRWLockExclusive(&g_k);
         else if (!TryAcquireSRWLockExclusive(&g_k)) occ_lock_contended();   // [kernel] occupancy: counts g_k contention
     }
-    ~Guard() { ReleaseSRWLockExclusive(&g_k); }
+    ~Guard() {
+        if (held) ReleaseSRWLockExclusive(&g_k);
+    }
 };
 
 void remove_from(std::vector<KThread*>& v, KThread* t) { v.erase(std::remove(v.begin(), v.end(), t), v.end()); }
@@ -163,13 +167,15 @@ int physical_core_count() {
 // and lock_spin_threads = main; each of those keys set in the ini or the environment still wins. A spinning thread keeps its core busy
 // instead of sleeping, so auto turns it on only with 8 or more physical cores (the six guest cores, the render thread and the driver keep
 // a smaller CPU busy already; a Steam Deck has 4). true / false force it.
-bool wait_spin_on() {
+bool wait_spin_on(bool* is_auto = nullptr) {
     std::string v = config_get_str("kernel", "wait_spin", "auto");
     for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (v.empty() || v == "auto") {
+        if (is_auto) *is_auto = true;
         const int cores = physical_core_count();
         const bool r = cores >= 8;
-        NXLOG_I("kernel", "[kernel] wait_spin = auto: %s (%d physical cores)", r ? "on" : "off", cores);
+        if (r && host_is_handheld()) NXLOG_I("kernel", "[kernel] wait_spin = auto: handheld (main+Basic_Worker 10 us, %d physical cores)", cores);
+        else NXLOG_I("kernel", "[kernel] wait_spin = auto: %s (%d physical cores)", r ? "on" : "off", cores);
         return r;
     }
     return !(v == "false" || v == "0" || v == "off" || v == "no");
@@ -180,17 +186,22 @@ const WaitTuning& wait_tuning() {      // first called before g_k is taken (conf
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         v.hz = f.QuadPart;
-        const bool spin_set = wait_spin_on();
-        const int64_t us = config_get_int("kernel", "spin_us", spin_set ? 30 : 0);
+        bool auto_spin = false;
+        const bool spin_set = wait_spin_on(&auto_spin);
+        const bool handheld_auto = spin_set && auto_spin && host_is_handheld();
+        const int64_t def_us = spin_set ? (handheld_auto ? 10 : 30) : 0;
+        const char* def_spin_threads = spin_set ? "main,Basic_Worker" : "";
+        const char* def_lock_threads = spin_set ? (handheld_auto ? "main,Basic_Worker" : "main") : "";
+        const int64_t us = config_get_int("kernel", "spin_us", def_us);
         v.spin = us > 0 ? us * v.hz / 1000000 : 0;
         v.stats_s = config_get_int("kernel", "wait_stats", 0);
         // [kernel] lock_spin_us (experiment, notes/threads.md): ArbitrateLock first polls the mutex word this long without the kernel lock and
         // returns (the guest retries its compare-and-swap) when the owner has released it, before it queues as a waiter. A queued waiter is
         // handed the mutex and owns it until the host wakes it (5-10 us), so contended locks convoy; a spinner never makes that hand-over.
-        const int64_t lus = config_get_int("kernel", "lock_spin_us", spin_set ? 30 : 0);
+        const int64_t lus = config_get_int("kernel", "lock_spin_us", def_us);
         v.lock_spin = lus > 0 ? lus * v.hz / 1000000 : 0;
-        const std::string sl = config_get_str("kernel", "spin_threads", spin_set ? "main,Basic_Worker" : ""),
-                          ll = config_get_str("kernel", "lock_spin_threads", spin_set ? "main" : "");
+        const std::string sl = config_get_str("kernel", "spin_threads", def_spin_threads),
+                          ll = config_get_str("kernel", "lock_spin_threads", def_lock_threads);
         v.spin_names = name_list(sl);
         v.lock_names = name_list(ll);
         if (v.lock_spin) NXLOG_I("kernel", "ArbitrateLock polls the mutex word %lld us before queueing ([kernel] lock_spin_us), threads: %s", static_cast<long long>(lus),
@@ -246,18 +257,23 @@ void stats_report_loop(int64_t seconds) {
 void sleep_locked(KThread& t, DWORD ms) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && GetCurrentThreadId() == g_blocked_tid.load(std::memory_order_relaxed)) {
-        if (!SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0)) {
+        t.sleeping = true;
+        const BOOL ok = SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0);
+        t.sleeping = false;
+        if (!ok) {
             ReleaseSRWLockExclusive(&g_k);
             fn();
             AcquireSRWLockExclusive(&g_k);
         }
         return;
     }
+    t.sleeping = true;
     SleepConditionVariableSRW(thread_cv(t), &g_k, ms, 0);
+    t.sleeping = false;
 }
 
-// Waits (g_k held, released while sleeping) until t.wake or the timeout; false on timeout.
-bool block_on_wake(KThread& t, int64_t timeout_ns, int kind) {
+// Waits (g_k held, released while sleeping; released on spin fast-return when !stats && !g_occ_on) until t.wake or the timeout; false on timeout.
+bool block_on_wake(KThread& t, Guard& lk, int64_t timeout_ns, int kind = 0) {
     const int64_t until = timeout_ns < 0 ? 0 : now_ns() + timeout_ns;
     if (t.wake) return true;
     const WaitTuning& wt = wait_tuning();
@@ -270,7 +286,19 @@ bool block_on_wake(KThread& t, int64_t timeout_ns, int kind) {
         int64_t end = t0 + wt.spin;
         if (timeout_ns > 0 && timeout_ns < 1000000000) end = std::min(end, t0 + timeout_ns * wt.hz / 1000000000);
         ReleaseSRWLockExclusive(&g_k);
-        while (!__atomic_load_n(&t.wake, __ATOMIC_ACQUIRE) && qpc_now() < end) YieldProcessor();
+        bool hit = false;
+        for (uint32_t i = 0;; i++) {
+            if (__atomic_load_n(&t.wake, __ATOMIC_ACQUIRE)) {
+                hit = true;
+                break;
+            }
+            if ((i & 15) == 15 && qpc_now() >= end) break;
+            YieldProcessor();
+        }
+        if (hit && !stats && !g_occ_on) {
+            lk.held = false;
+            return true;
+        }
         AcquireSRWLockExclusive(&g_k);
         spun = t.wake;
     }
@@ -315,13 +343,14 @@ void wake_thread(KThread& t, uint32_t result) {
     __atomic_store_n(&t.wake, true, __ATOMIC_RELEASE);     // read without g_k by a thread spinning in block_on_wake
     if (g_stats.load(std::memory_order_relaxed)) g_woken_at[&t] = qpc_now();
     if (g_occ_on && t.occ_group == 1) occ_main_woken();
-    WakeConditionVariable(thread_cv(t));
+    if (t.sleeping) WakeConditionVariable(thread_cv(t));
 }
 
 void thread_mark_exited(KThread& t) {
     Guard g;
     t.exited = true;
-    for (KThread* w : g_sync_waiters) WakeConditionVariable(thread_cv(*w));
+    for (KThread* w : g_sync_waiters)
+        if (w->sleeping) WakeConditionVariable(thread_cv(*w));
 }
 
 void sync_reset() {
@@ -375,7 +404,7 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     me.wait_mutex = addr;
     me.wait_tag = tag;
     g_mutex_waiters.push_back(&me);
-    block_on_wake(me, -1, 1);
+    block_on_wake(me, g, -1, 1);
     return me.wait_result;
 }
 
@@ -402,7 +431,7 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
     g_cv_waiters.push_back(&me);
     store32(key, 1);
     unlock_mutex(mutex);
-    if (timeout_ns == 0 || !block_on_wake(me, timeout_ns, 2)) {
+    if (timeout_ns == 0 || !block_on_wake(me, g, timeout_ns, 2)) {
         // Timed out (not handed the mutex): leave the condition variable or the mutex queue a signal moved us to, return without
         // the mutex (the SDK re-locks it itself: TimedWait -> InternalCriticalSection::Enter).
         remove_from(g_cv_waiters, &me);
@@ -469,7 +498,7 @@ uint32_t wait_for_address(uint64_t addr, uint32_t type, int32_t value, int64_t t
     me.wait_addr = addr;
     me.wait_result = 0;
     g_addr_waiters.push_back(&me);
-    if (!block_on_wake(me, timeout_ns)) {
+    if (!block_on_wake(me, g, timeout_ns, 0)) {
         remove_from(g_addr_waiters, &me);
         return kTimedOut;
     }
@@ -485,7 +514,6 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
     if (addr & 3) return kInvalidAddress;
     if (type > 2) return kInvalidEnum;
     Guard g;
-    int waiters = static_cast<int>(std::count_if(g_addr_waiters.begin(), g_addr_waiters.end(), [&](KThread* t) { return t->wait_addr == addr; }));
     switch (type) {
         case 0:  // Signal
             break;
@@ -493,6 +521,7 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
             if (!cas32(addr, static_cast<uint32_t>(value), static_cast<uint32_t>(value + 1))) return kInvalidState;
             break;
         case 2: {  // SignalAndModifyByWaitingCountIfEqual
+            const int waiters = static_cast<int>(std::count_if(g_addr_waiters.begin(), g_addr_waiters.end(), [&](KThread* t) { return t->wait_addr == addr; }));
             int32_t updated;
             if (count <= 0)
                 updated = waiters ? value - 2 : value + 1;
@@ -504,6 +533,7 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
             break;
         }
     }
+    if (g_addr_waiters.empty()) return kOk;
     int n = 0;
     while (count <= 0 || n < count) {
         KThread* t = pick_best(g_addr_waiters, &KThread::wait_addr, addr);
@@ -579,13 +609,14 @@ uint32_t cancel_synchronization(uint32_t thread_handle) {
     if (!t) return kInvalidHandle;
     Guard g;
     t->cancel_sync = true;
-    if (std::find(g_sync_waiters.begin(), g_sync_waiters.end(), t.get()) != g_sync_waiters.end()) WakeConditionVariable(thread_cv(*t));
+    if (std::find(g_sync_waiters.begin(), g_sync_waiters.end(), t.get()) != g_sync_waiters.end() && t->sleeping) WakeConditionVariable(thread_cv(*t));
     return kOk;
 }
 
 void notify_waitable_changed() {
     Guard g;
-    for (KThread* t : g_sync_waiters) WakeConditionVariable(thread_cv(*t));
+    for (KThread* t : g_sync_waiters)
+        if (t->sleeping) WakeConditionVariable(thread_cv(*t));
 }
 
 bool kernel_names_wanted() {

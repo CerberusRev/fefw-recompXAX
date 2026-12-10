@@ -14,11 +14,14 @@ NXTEST(board_detection_matches_known_handhelds) {
     CHECK(nxrt::host_board_is_handheld("83N6", "Legion Go S 8APU1"));
     CHECK(nxrt::host_board_is_handheld("", "legion go s"));
 
-    // ASUS ROG Ally / ROG Ally X
+    // ASUS ROG Ally / ROG Ally X / ROG Xbox Ally X
     CHECK(nxrt::host_board_is_handheld("ROG Ally RC71L_RC71L", "ROG Ally"));
     CHECK(nxrt::host_board_is_handheld("ROG Ally X RC72LA_RC72LA", "ROG Ally"));
     CHECK(nxrt::host_board_is_handheld("rog ally x rc72la_rc72la", ""));
     CHECK(nxrt::host_board_is_handheld("", "ROG Ally"));
+    CHECK(nxrt::host_board_is_handheld("ROG Xbox Ally X RC73XA_RC73XA", "ROG Xbox Ally X"));
+    CHECK(nxrt::host_board_is_handheld("rog xbox ally x rc73xa_rc73xa", ""));
+    CHECK(nxrt::host_board_is_handheld("", "ROG Xbox Ally"));
 
     // Desktop / laptop boards must not match
     CHECK(!nxrt::host_board_is_handheld("System Product Name", "ASUS ROG STRIX"));

@@ -194,6 +194,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
             const int wait_ms = lean && !watching ? idle_poll_ms : poll_ms;
             if (g->cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [g] { return g->stop; })) return;
         }
+        const bool prev_watching = watching;
         watching = false;
         ULONG need = 0;
         LONG st = nt_query(kSystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &need);
@@ -213,7 +214,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
                 mine = reinterpret_cast<const ThreadRec*>(rec + sizeof(ProcRec));
                 nthreads = p->number_of_threads;
             } else {
-                snap.procs[ppid] = *reinterpret_cast<const uint64_t*>(rec + 0x28) + *reinterpret_cast<const uint64_t*>(rec + 0x30);
+                if (!lean || prev_watching) snap.procs[ppid] = *reinterpret_cast<const uint64_t*>(rec + 0x28) + *reinterpret_cast<const uint64_t*>(rec + 0x30);
                 if (!lean) {
                     const USHORT len = *reinterpret_cast<const USHORT*>(rec + 0x38);
                     const wchar_t* nm = *reinterpret_cast<const wchar_t* const*>(rec + 0x40);
@@ -243,7 +244,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
             const bool ready = r.thread_state == kStateReady || r.thread_state == kStateStandby;
             if (ready && r.context_switches == s.switches) s.ready_polls++;
             else s.ready_polls = ready ? 1 : 0;
-            if (s.ready_polls >= 1 || s.boosted) watching = true;   // ready now: poll again soon
+            if ((lean ? s.ready_polls >= 2 : s.ready_polls >= 1) || s.boosted) watching = true;   // ready now: poll again soon
             s.switches = r.context_switches;
             HANDLE h = static_cast<HANDLE>(t->host_handle);
             if (s.boosted) {                                    // boosted: keep it for boost_polls polls, then back to its band
