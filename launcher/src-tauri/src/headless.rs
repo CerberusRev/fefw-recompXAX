@@ -150,7 +150,11 @@ fn config_base(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
+/// launcher.json's folder: as the window has it (crate::recomplauncher_dir() under RecompLauncher).
 fn config_dir() -> Result<PathBuf, String> {
+    if let Some(d) = crate::recomplauncher_dir() {
+        return Ok(d);
+    }
     let base = config_base(|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)).ok_or("No settings folder: HOME is not set.")?;
     Ok(base.join(conf("identifier")))
 }

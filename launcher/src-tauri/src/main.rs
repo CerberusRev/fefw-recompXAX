@@ -79,8 +79,30 @@ struct Config {
     lsfg_performance: bool,
 }
 
+/// Under RecompLauncher (RECOMPLAUNCHER=1 and its data folder, RECOMPLAUNCHER_DATA): `<data>/launcher`, where the window keeps
+/// launcher.json and its webview's data in place of the user's config and local data folders, so nothing is written outside the
+/// game's folders. None started any other way: those places stay as they are.
+pub(crate) fn recomplauncher_dir() -> Option<PathBuf> {
+    recomplauncher_dir_from(|k| std::env::var_os(k))
+}
+
+fn recomplauncher_dir_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("RECOMPLAUNCHER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    var("RECOMPLAUNCHER_DATA").map(PathBuf::from).filter(|p| p.is_absolute()).map(|d| d.join("launcher"))
+}
+
+/// The folder of launcher.json and the window's other small files: Tauri's app_config_dir(), or recomplauncher_dir().
+fn app_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    match recomplauncher_dir() {
+        Some(d) => Ok(d),
+        None => app.path().app_config_dir().map_err(|e| e.to_string()),
+    }
+}
+
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let dir = app_config_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     Ok(dir.join("launcher.json"))
 }
@@ -767,7 +789,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         extra_env = lsfg::env(Path::new(&st.dll), cfg.lsfg_multiplier, &cfg.lsfg_flow_scale, cfg.lsfg_performance);
     }
     let report_opts = report::Options {
-        config_dir: app.path().app_config_dir().ok(),
+        config_dir: app_config_dir(&app).ok(),
         dump_dir: cfg.dump_dir.clone(),
         launcher_dir: exe_dir(),
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -780,7 +802,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
 
 /// Where the controller volumes to put back are kept (pad_volume.rs).
 fn pad_volume_file(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join("pad-volume.json"))
+    app_config_dir(app).ok().map(|d| d.join("pad-volume.json"))
 }
 
 /// Opens LSFG-VK's install instructions in the browser (Settings, when the layer is missing). A fixed address, nothing from the page.
@@ -1407,6 +1429,14 @@ fn main() {
         .manage(Arc::new(update::Shared::default()))
         .manage(Arc::new(fetch::Shared::default()))
         .setup(|app| {
+            // the window of tauri.conf.json (create: false), made here so that under RecompLauncher its webview keeps its data in
+            // recomplauncher_dir() rather than the user's local data folder
+            let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("no main window in tauri.conf.json")?;
+            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &conf)?;
+            if let Some(dir) = recomplauncher_dir() {
+                window = window.data_directory(dir.join("webview"));
+            }
+            window.build()?;
             // a controller volume an earlier session could not put back; not while a game it was raised for may still run
             if let Some(file) = pad_volume_file(app.handle()).filter(|_| cfg!(target_os = "linux")) {
                 if !headless::game_running(&headless::install_dirs(&load_config(app.handle()))) {
@@ -1501,6 +1531,21 @@ fn main() {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_files_go_to_recomplauncher_data_only_under_it() {
+        let data = if cfg!(windows) { "C:\\games\\fefw\\recompdata" } else { "/games/fefw/recompdata" };
+        let env =
+            |pairs: Vec<(&'static str, &'static str)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| std::ffi::OsString::from(v));
+        assert_eq!(
+            recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1"), ("RECOMPLAUNCHER_DATA", data)])),
+            Some(PathBuf::from(data).join("launcher"))
+        );
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER_DATA", data)])), None, "not started by RecompLauncher: the usual places");
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1")])), None, "no data folder: the usual places");
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1"), ("RECOMPLAUNCHER_DATA", "recompdata")])), None, "not absolute");
+        assert_eq!(recomplauncher_dir_from(env(vec![])), None);
+    }
 
     #[test]
     fn resolve_exe_dir_handles_unpacked_and_mounted_appimage() {
