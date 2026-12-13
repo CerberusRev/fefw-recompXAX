@@ -1153,6 +1153,12 @@ fn current_version(own: String) -> String {
         .unwrap_or_else(|| update::BUILD_ID.map(String::from).unwrap_or(own))
 }
 
+/// Whether RecompLauncher installs and updates the game (update::managed): the window then skips its quiet check at start.
+#[tauri::command]
+fn update_managed() -> bool {
+    update::managed()
+}
+
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<update::Check, String> {
     let current = current_version(app.package_info().version.to_string());
@@ -1517,6 +1523,7 @@ fn main() {
             open_external_url,
             open_setup_log,
             check_update,
+            update_managed,
             update_status,
             start_update,
             cancel_update,
