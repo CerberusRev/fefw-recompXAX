@@ -1294,11 +1294,14 @@ fn prepare_fail(msg: &str) -> i32 {
     1
 }
 
-/// Whether the release package in this folder was set up before (fefw.ini written) and its tools would not build fefw.exe again. Only
-/// reads, so it needs no install lock.
+/// Whether the release package in `install` was set up before (`fefw.ini` written, translated shaders present and current) and its
+/// tools would not build fefw.exe again. Only reads, so it needs no install lock.
+fn already_built_in(install: &Path, build_current: impl FnOnce(&Path) -> bool) -> bool {
+    is_package_dir(install) && install.join(settings::GAME_INI).is_file() && setup::package_shaders_ok(install) && build_current(install)
+}
+
 fn already_built() -> bool {
-    let install = exe_dir();
-    package_tools().is_some() && install.join(settings::GAME_INI).is_file() && update::rebuild_needed(&install, &install).0 == Some(false)
+    already_built_in(&exe_dir(), |install| update::rebuild_needed(install, install).0 == Some(false))
 }
 
 /// --prepare --game <dump folder or .nup> [--dlc <folder of add-ons>]: the same setup the Setup page runs (setup::run), without a window.
@@ -1533,9 +1536,56 @@ fn main() {
         .expect("error while running the launcher");
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn already_built_requires_package_ini_shaders_and_current_build() {
+        let base = std::env::temp_dir().join(format!("fefw-already-built-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("tools/build")).unwrap();
+        std::fs::write(install.join("tools/build/fefw_build.py"), "").unwrap();
+        std::fs::write(install.join(settings::GAME_INI), "[fs]\nromfs = ./dump/romfs\n").unwrap();
+        std::fs::create_dir_all(install.join("shader_cache/spirv")).unwrap();
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+        let stamp = serde_json::json!({
+            "complete": true,
+            "translator_version": setup::SHADER_TRANSLATOR_VERSION,
+            "romfs": "./dump/romfs",
+            "crashed": 0,
+            "no_float64": setup::no_float64(),
+        });
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+
+        assert!(already_built_in(&install, |_| true));
+        assert!(!already_built_in(&install, |_| false));
+
+        // Clearing spirv/results.tsv or setup.json makes already_built fail before running fefw_build.py --check
+        std::fs::remove_file(install.join("shader_cache/spirv/results.tsv")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run without results.tsv")));
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+
+        std::fs::remove_file(install.join("shader_cache/setup.json")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run without setup.json")));
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+
+        std::fs::remove_dir_all(install.join("shader_cache")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run after clearing shader_cache")));
+
+        // Restoring shaders and removing fefw.ini or package tools also fails
+        std::fs::create_dir_all(install.join("shader_cache/spirv")).unwrap();
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+        std::fs::remove_file(install.join(settings::GAME_INI)).unwrap();
+        assert!(!already_built_in(&install, |_| true));
+        std::fs::write(install.join(settings::GAME_INI), "").unwrap();
+        std::fs::remove_file(install.join("tools/build/fefw_build.py")).unwrap();
+        assert!(!already_built_in(&install, |_| true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn window_files_go_to_recomplauncher_data_only_under_it() {
@@ -1552,6 +1602,7 @@ mod tests {
         assert_eq!(recomplauncher_dir_from(env(vec![])), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolve_exe_dir_handles_unpacked_and_mounted_appimage() {
         let base = std::env::temp_dir().join(format!("fefw-exe-dir-test-{}", std::process::id()));
