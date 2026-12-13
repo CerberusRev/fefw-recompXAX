@@ -93,7 +93,7 @@ fn canonical(key: &str, v: &str, handheld: bool) -> String {
         ("fefw/render_ratio", "0") => "0.5".into(),
         ("fefw/shadow_size", "0") if !handheld => "2048".into(),
         ("fefw/quality", "console") if !handheld => "docked".into(),
-        ("dlss/upscaler", "fsr") => "fsr3".into(),
+        ("dlss/upscaler", "fsr" | "fsr4") => "fsr3".into(),
         ("dlss/frame_gen", "1" | "dlssg") => "dlss".into(),
         ("dlss/frame_gen", "3" | "fsr") => "fsr3".into(),
         _ => m,
@@ -218,6 +218,10 @@ mod tests {
         // frame_gen = 2 loads DLSS-G without generating frames, so it must stay distinct from enabled DLSS
         assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 2\n")), None);
         assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 1\n")), Some("NVIDIA DLSS (RTX 40 or newer)"));
+        // fsr, fsr3 and fsr4 all resolve to the AMD FSR upscaler choice
+        for v in ["fsr", "fsr3", "fsr4"] {
+            assert_eq!(held(setting(&all, "upscaler"), &Ini::parse(&format!("[dlss]\nupscaler = {v}\n"))), Some("AMD FSR 3 / 4 (needs AMD's files)"));
+        }
         assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = off\n")), Some("16:9 (centred, default)"));
         assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = 21x9\n")), Some("21:9"));
         assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = full\n")), Some("Full width"));

@@ -25,7 +25,7 @@ const char* backend_name(Backend b) {
     switch (b) {
         case Backend::Taau: return "TAAU";
         case Backend::Bilinear: return "Bilinear";
-        case Backend::Fsr3: return "FSR 3.1";
+        case Backend::Fsr3: return "FSR";
         case Backend::Dlss: return "DLSS";
         case Backend::Xess: return "XeSS";
         case Backend::Auto: return "Auto";
@@ -37,7 +37,7 @@ Backend backend_from_id(const char* id) {
     if (!id) return Backend::Unknown;
     if (!std::strcmp(id, "taau") || !std::strcmp(id, "spatial_taau")) return Backend::Taau;
     if (!std::strcmp(id, "bilinear") || !std::strcmp(id, "spatial")) return Backend::Bilinear;
-    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr")) return Backend::Fsr3;
+    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr4") || !std::strcmp(id, "fsr")) return Backend::Fsr3;
     if (!std::strcmp(id, "dlss") || !std::strcmp(id, "dlaa")) return Backend::Dlss;
     if (!std::strcmp(id, "xess")) return Backend::Xess;
     if (!std::strcmp(id, "auto")) return Backend::Auto;
@@ -72,15 +72,17 @@ Snapshot snapshot() {
     return g_snap;   // a copy: the caller keeps it across frames
 }
 
-void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h) {
+void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h, const char* detail) {
+    const char* d = detail ? detail : "";
     std::lock_guard<std::mutex> lk(g_mu);
     Snapshot& s = writable();
     if (s.seen && s.configured == configured && s.actual == actual && s.render_w == render_w && s.render_h == render_h && s.output_w == output_w &&
-        s.output_h == output_h)
+        s.output_h == output_h && std::strcmp(s.detail, d) == 0)
         return;
     s.seen = true;
     s.configured = configured;
     s.actual = actual;
+    std::snprintf(s.detail, sizeof(s.detail), "%s", d);
     s.fallback = configured != Backend::Auto && configured != actual;
     if (!s.fallback) s.reason[0] = '\0';   // the backend recovered: the old wording would be a lie
     s.render_w = render_w;

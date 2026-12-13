@@ -111,7 +111,7 @@ constexpr IniKey kIni[] = {
     {"dlss", "upscaler", "taau", Norm::Text, true, "upscaler"},
     {"dlss", "frame_gen", "0", Norm::Text, true, "frame generation"},
     {"dlss", "preset", "default", Norm::Text, false, "DLSS model"},
-    {"dlss", "sharpness", "0", Norm::Number, true, "FSR 3 sharpening"},
+    {"dlss", "sharpness", "0", Norm::Number, true, "FSR sharpening"},
     {"dlss", "history_weight", "12", Norm::Number, true, "TAAU history"},
     {"media", "movies", "host", Norm::Text, true, "movies"},
     {"log", "level", "info", Norm::Text, false, "log level"},
@@ -177,7 +177,7 @@ std::string canonical_ini(const IniKey& k, const std::string& v) {
             if ((n == "console" || n.empty()) && !hh) return "docked";
         }
     } else if (!std::strcmp(k.sec, "dlss")) {
-        if (!std::strcmp(k.key, "upscaler") && n == "fsr") return "fsr3";
+        if (!std::strcmp(k.key, "upscaler") && (n == "fsr" || n == "fsr4")) return "fsr3";
         if (!std::strcmp(k.key, "frame_gen")) {
             if (n == "off" || n == "false" || n == "none" || n.empty()) return "0";
             if (n == "1" || n == "dlssg" || n == "on") return "dlss";
@@ -648,8 +648,8 @@ constexpr const char* kDetailLevelNames[] = {"Full", "Reduced"};
 constexpr const char* kDetailLevelVals[] = {"full", "reduced"};
 constexpr const char* kPresetNames[] = {"Low", "Medium (console)", "High", "Ultra"};
 static_assert(std::size(kPresetNames) == kGraphicsPresetCount);
-constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "NVIDIA DLSS (RTX, Streamline)", "AMD FSR 3 (FidelityFX)",
-                                          "Intel XeSS (DP4a)", "Auto (DLSS, XeSS, FSR 3, TAAU)"};
+constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "NVIDIA DLSS (RTX, Streamline)", "AMD FSR (3 / 4, FidelityFX)",
+                                          "Intel XeSS (DP4a)", "Auto (DLSS, XeSS, FSR, TAAU)"};
 constexpr const char* kUpscalerVals[] = {"taau", "dlss", "fsr3", "xess", "auto"};
 constexpr int kUpscalerCount = static_cast<int>(std::size(kUpscalerVals));
 constexpr const char* kFgNames[] = {"Off", "NVIDIA DLSS Frame Generation (RTX 40 or newer)", "AMD FSR 3 frame generation"};
@@ -684,7 +684,7 @@ void upscaling_group(Menu& m) {
         const IniKey& up = *ini_key("dlss", "upscaler");
         ini_combo_row(m, up, "Upscaler",
                       "What answers the game's DLSS calls. TAAU needs nothing; DLSS needs an RTX GPU and the Streamline DLLs ([upscale] dlss_dll); "
-                      "FSR 3 runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll); "
+                      "FSR runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll; uses FSR 4 on supported AMD GPUs and FSR 3 elsewhere); "
                       "XeSS runs on any GPU with DP4a (best on Intel Arc) and needs libxess.dll (upscalers\\xess next to the launcher, or "
                       "[upscale] xess_dll). One that cannot run falls back to TAAU and the log names the missing file.",
                       kUpscalerNames, kUpscalerVals, kUpscalerCount);
@@ -702,7 +702,7 @@ void upscaling_group(Menu& m) {
             }
         }
         if (u == "fsr3")
-            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
+            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR sharpening", nullptr,
                           std::array<const char*, 5>{"Off", "0.25", "0.5", "0.75", "1 (sharpest)"}.data(),
                           std::array<const char*, 5>{"0", "0.25", "0.5", "0.75", "1"}.data(), 5);
         if (u == "taau" || u.empty())
@@ -746,8 +746,9 @@ void upscaling_group(Menu& m) {
                             capped ? (std::string(" ") + tr("(above 1440p the game's render-target pool holds half per side at most)")).c_str() : "",
                             wide_next && wide_aspect(ow, oh) ? tr(", ultrawide") : "");
     }
-    const char* in_use = nvn::be::dlss_upscaler_in_use();
-    ImGui::TextDisabled(tr("Running: %s. Files found: DLSS %s, FSR 3 %s, XeSS %s."), in_use ? in_use : tr("no DLSS call yet"),
+    const render_status::Snapshot rs = render_status::snapshot();
+    const char* in_use = rs.seen && rs.detail[0] ? rs.detail : nvn::be::dlss_upscaler_in_use();
+    ImGui::TextDisabled(tr("Running: %s. Files found: DLSS %s, FSR %s, XeSS %s."), in_use ? in_use : tr("no DLSS call yet"),
                         extras::temporal_dlss_available() ? tr("yes") : tr("no"), extras::temporal_ffx_available() ? tr("yes") : tr("no"),
                         extras::temporal_xess_available() ? tr("yes") : tr("no"));
 }
@@ -890,10 +891,11 @@ void live_status_group() {
         const uint64_t now = FrameLimiter::now_ns();
         if (!last || now - last >= 1000000000ull) {
             last = now;
+            const char* actual_raw = s.detail[0] ? s.detail : render_status::backend_name(s.actual);
             NXLOG_D(kTag,
                     "live render state: seen %d, upscaler %s -> %s (fallback %d)%s%s, render %dx%d -> %dx%d (%d%%), screen %dx%d, "
                     "frame generation %s (dlss %d, fsr3 %d), pause %s, status %u, %u game frames, %u shown, %u generated (%.1f -> %.1f fps), measured %d",
-                    s.seen ? 1 : 0, render_status::backend_name(s.configured), render_status::backend_name(s.actual), s.fallback ? 1 : 0,
+                    s.seen ? 1 : 0, render_status::backend_name(s.configured), actual_raw, s.fallback ? 1 : 0,
                     s.reason[0] ? ", reason: " : "", s.reason, s.render_w, s.render_h, s.output_w, s.output_h, s.percent, s.screen_w, s.screen_h,
                     render_status::framegen_name(s.fg), s.fg_dlss ? 1 : 0, s.fg_ffx ? 1 : 0, render_status::pause_name(s.pause), s.status,
                     s.game_frames, s.shown_frames, s.generated, s.game_fps, s.shown_fps, s.measured ? 1 : 0);
@@ -906,11 +908,11 @@ void live_status_group() {
     }
     if (s.seen) {
         // The backend that really ran, and the one the configuration asked for when they differ.
+        const char* actual_label = s.detail[0] ? s.detail : tr(render_status::backend_name(s.actual));
         if (s.fallback)
-            ImGui::Text(tr("Upscaler: %s -> %s (fell back)"), tr(render_status::backend_name(s.configured)),
-                        tr(render_status::backend_name(s.actual)));
+            ImGui::Text(tr("Upscaler: %s -> %s (fell back)"), tr(render_status::backend_name(s.configured)), actual_label);
         else
-            ImGui::Text(tr("Upscaler: %s (%s)"), tr(render_status::backend_name(s.actual)),
+            ImGui::Text(tr("Upscaler: %s (%s)"), actual_label,
                         s.configured == render_status::Backend::Auto ? tr("chosen by Auto") : tr("as configured"));
         if (s.fallback && s.reason[0]) nxrt::gfx::text_wrapped("%s", s.reason);
         // The pass's own extents: the input it upscaled and the output it wrote.

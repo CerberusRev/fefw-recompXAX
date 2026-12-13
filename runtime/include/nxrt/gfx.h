@@ -172,6 +172,9 @@ struct DeviceFeatures {
     bool present_id = false;              // VK_KHR_present_id (feature presentId)
     bool low_latency2 = false;            // VK_NV_low_latency2 (NVIDIA Reflex)
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
+    bool cooperative_matrix = false;      // VK_KHR_cooperative_matrix (FSR 4 ML upscaling)
+    bool shader_float8 = false;           // VK_EXT_shader_float8 (FSR 4 FP8 ML upscaling on RDNA 4)
+    bool shader_float8_cooperative_matrix = false;
 };
 
 // GPU workarounds, decided once at device creation (vk_device.cpp; the "gfx: GPU quirks" log line names those in effect).

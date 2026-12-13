@@ -1095,6 +1095,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT apage = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT aaf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
     VkPhysicalDeviceFaultFeaturesEXT afault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR acoop = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+#ifdef VK_EXT_shader_float8
+    VkPhysicalDeviceShaderFloat8FeaturesEXT af8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+#endif
     std::vector<const char*> dev_exts;
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
@@ -1162,6 +1166,12 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // the FSR SDK v2.4.0 upscaler builds compute shaders with derivative groups wherever the GPU offers them (it does not check that the
     // device enabled them: VUID-VkShaderModuleCreateInfo-pCode-08740 / 08742 otherwise); the NV extension shares the feature struct
     if (!add_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, &acsd)) add_ext(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, &acsd);
+    // FSR 4's FP8 ML upscaling path on RDNA 4 uses cooperative matrices and 8-bit floats (SDK v2.4.0); enable both when the GPU offers them
+    // so the logical device's enabled features match what the FidelityFX backend sees on the physical device.
+    const bool x_coop = add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &acoop);
+#ifdef VK_EXT_shader_float8
+    const bool x_f8 = add_ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &af8);
+#endif
     // FSR 3's DLLs take the last device-local type an image allows that the CPU cannot map. Mesa 26.3.1's RADV lists the device coherent
     // types for an image only on a device with this feature, which left a protected type last on a Ryzen Z1 Extreme: the upscaled scene
     // was plain white. With it, FSR gets the type it got from earlier Mesa. VMA leaves those types alone (its allocator flag is not set)
@@ -1195,6 +1205,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     a13.synchronization2 = VK_TRUE;
     a13.robustImageAccess = VK_FALSE;
     afault.deviceFaultVendorBinary = VK_FALSE;   // only the fault descriptions, no vendor crash dump
+    acoop.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+#ifdef VK_EXT_shader_float8
+    if (!x_coop || !acoop.cooperativeMatrix) af8.shaderFloat8CooperativeMatrix = VK_FALSE;
+#endif
     avail.features.robustBufferAccess = VK_FALSE;
     VkPhysicalDeviceFeatures2& en = avail;
     const VkPhysicalDeviceFeatures& af = avail.features;
@@ -1264,16 +1278,22 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.present_id = x_pid && apid.presentId;
     features_.low_latency2 = x_ll2 && features_.present_id;
     features_.anti_lag = x_aal && aal.antiLag;
+    features_.cooperative_matrix = x_coop && acoop.cooperativeMatrix;
+#ifdef VK_EXT_shader_float8
+    features_.shader_float8 = x_f8 && af8.shaderFloat8;
+    features_.shader_float8_cooperative_matrix = x_f8 && af8.shaderFloat8CooperativeMatrix;
+#endif
     features_.ubo_robustness = (x_prb && aprb.pipelineRobustness) ? (rba2 ? 2 : 1) : 0;   // robustBufferAccess itself is a required feature
     if (x_acm && acm.deviceCoherentMemory)
         NXLOG_I(kTag, "device coherent memory enabled, so FSR 3 does not allocate in protected memory ([gfx] amd_coherent_memory)");
     NXLOG_I(kTag, "texture compression on this GPU: BC %s, ASTC-LDR %s, ETC2 %s", features_.bc ? "yes" : "no",
             features_.astc_ldr ? "yes" : "no", features_.etc2 ? "yes" : "no");
-    NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d gpuCheckpoints %d amdMarkers %d",
+    NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d gpuCheckpoints %d amdMarkers %d coopMatrix %d float8 %d",
             features_.geometry_shader, features_.shader_float64, features_.shader_int64, features_.dual_src_blend, features_.logic_op,
             features_.multi_viewport, features_.shader_draw_parameters, features_.descriptor_indexing, features_.fragment_shader_interlock,
             features_.depth_clip_control, features_.custom_border_color, features_.external_memory_host, features_.push_descriptor,
-            features_.ubo_robustness, features_.device_fault, features_.gpu_checkpoints, features_.buffer_marker_amd);
+            features_.ubo_robustness, features_.device_fault, features_.gpu_checkpoints, features_.buffer_marker_amd,
+            features_.cooperative_matrix, features_.shader_float8);
     {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT xh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, features_.external_memory_host ? &xh : nullptr};
@@ -1489,6 +1509,7 @@ Device::~Device() {
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     extras::framegen_shutdown(this);
     extras::ffx_fg_shutdown(*this);
+    extras::temporal_ffx_shutdown(this);   // the FFX upscaler context holds device resources
     extras::xess_shutdown();   // the XeSS context holds device memory
     if (impl_ && vma_) {
         for (auto& [mt, pool] : impl_->demotable_active) if (pool) vmaDestroyPool(vma_, pool);

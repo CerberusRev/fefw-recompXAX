@@ -183,7 +183,7 @@
         {
             "id": "upscaler",
             "label": "Upscaler",
-            "help": "TAAU works out of the box with no extra files. FSR 3 and XeSS download their vendor files on demand; DLSS needs NVIDIA's Streamline files. If a file is missing the game falls back to TAAU.",
+            "help": "TAAU works out of the box with no extra files. FSR (uses FSR 4 on supported AMD GPUs, FSR 3 elsewhere) and XeSS download their vendor files on demand; DLSS needs NVIDIA's Streamline files. If a file is missing the game falls back to TAAU.",
             "group": "Graphics",
             "defaults": {
                 "dlss/upscaler": "taau"
@@ -202,7 +202,7 @@
                     }
                 },
                 {
-                    "label": "AMD FSR 3 (needs AMD's files)",
+                    "label": "AMD FSR 3 / 4 (needs AMD's files)",
                     "set": {
                         "dlss/upscaler": "fsr3"
                     }

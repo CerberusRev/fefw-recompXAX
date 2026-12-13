@@ -198,7 +198,7 @@ const TABS = [
         title: 'settings.sec.upscaling', icon: 'image-upscale', file: 'game', gpuNote: true,
         fields: [
           { id: 'upscaler', type: 'select', label: 'settings.upscaler.label', sec: 'dlss', key: 'upscaler', def: 'taau',
-            normalize: (v) => { const l = lowerOf(v); return l === 'fsr' ? 'fsr3' : l; },
+            normalize: (v) => { const l = lowerOf(v); return l === 'fsr' || l === 'fsr4' ? 'fsr3' : l; },
             options: [['taau', 'settings.upscaler.taau'], ['dlss', 'settings.upscaler.dlss', { nv: true }], ['fsr3', 'settings.upscaler.fsr3'],
               ['xess', 'settings.upscaler.xess'], ['auto', 'settings.upscaler.auto']],
             hint: IS_LINUX ? 'settings.upscaler.hintLinux' : 'settings.upscaler.hint' },
@@ -819,7 +819,7 @@ export async function render(el, ctx) {
       const ready = [];
       if (nvOk() && r.dlss.found) ready.push('DLSS');
       if (r.xess?.found) ready.push('XeSS');
-      if (r.fsr_upscaling.found) ready.push('FSR 3');
+      if (r.fsr_upscaling.found) ready.push('FSR');
       ready.push('TAAU');
       put('[data-inline-status="upscaler"]', t('settings.upscaler.autoAvailable', { list: ready.join(' → ') }));
     }

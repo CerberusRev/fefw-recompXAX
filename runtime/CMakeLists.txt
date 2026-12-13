@@ -163,6 +163,10 @@ if(NXRT_BUILD_TESTS)
     target_include_directories(nxrt_tests PRIVATE tests)
     # nxrt calls into the graphics shell (switch2.cpp: HDR metadata, tt_core.cpp: screenshot writes), so the tests link it when it is built
     target_link_libraries(nxrt_tests PRIVATE nxrt nxrt_zstd $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
+    if(NOT NXRT_BUILD_GFX)
+        # test_render_status.cpp tests the pure-data render_status module, which otherwise lives in nxrt_gfx.
+        target_sources(nxrt_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/render_status.cpp")
+    endif()
     # A code mod built against the public header, loaded by tests/test_mod_api.cpp: the mod side of the ABI.
     add_library(nxrt_test_mod SHARED tests/mods/test_mod.cpp)
     target_include_directories(nxrt_test_mod PRIVATE include)
