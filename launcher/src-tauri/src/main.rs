@@ -1266,11 +1266,26 @@ fn prepare_fail(msg: &str) -> i32 {
     1
 }
 
+/// Whether the release package in this folder was set up before (fefw.ini written) and its tools would not build fefw.exe again.
+fn already_built() -> bool {
+    let install = exe_dir();
+    package_tools().is_some()
+        && install.join(settings::GAME_INI).is_file()
+        && lock::acquire(&install).is_ok()
+        && update::rebuild_needed(&install, &install).0 == Some(false)
+}
+
 /// --prepare --game <dump folder or .nup> [--dlc <folder of add-ons>]: the same setup the Setup page runs (setup::run), without a window.
+/// Without --game it only checks: done when the package was set up before and is current.
 /// Prints `progress <0..1> <text>` lines; returns the exit code.
 fn prepare_headless(game: Option<String>, dlc: Option<String>) -> i32 {
     let game = match game.filter(|g| !g.trim().is_empty()) {
         Some(g) => g,
+        // without the copy: done when the package's fefw.exe is set up and current (nothing to build after an update)
+        None if already_built() => {
+            out_line("progress 1 Already built");
+            return 0;
+        }
         None => return prepare_fail("--prepare needs --game <dump folder or .nup file>."),
     };
     if let Some(why) = cpu::check() {
