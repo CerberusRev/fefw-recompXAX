@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -47,7 +48,13 @@ State& state() {
     return *s;
 }
 
-bool enabled() { return config_get_bool("update", "check", true); }
+// RecompLauncher installs and updates the game itself and sets RECOMPLAUNCHER=1 in what it starts: no check of our own then.
+bool under_recomplauncher() {
+    const char* v = std::getenv("RECOMPLAUNCHER");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+bool enabled() { return config_get_bool("update", "check", true) && !under_recomplauncher(); }
 
 struct Handle {
     HINTERNET h = nullptr;
