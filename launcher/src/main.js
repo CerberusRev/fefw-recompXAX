@@ -122,7 +122,8 @@ async function boot() {
   await initLang(() => redrawForLang());
   drawShell();
   go('play', { firstRun: !cfg.dump_dir });
-  if (!cfg.skip_update_check) checkNow(); // quietly: a failure only shows on the About page
+  // quietly: a failure only shows on the About page; none when RecompLauncher updates the game (About and Check now still say so)
+  if (!cfg.skip_update_check && !(await api('update_managed').catch(() => false))) checkNow();
 }
 
 boot();

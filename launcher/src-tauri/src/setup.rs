@@ -791,23 +791,35 @@ fn textures_ok(p: &Paths) -> bool {
     p.repo.join("tools").join("textures").join("third_party").join("astc-encoder").join("Source").join("astcenc.h").is_file()
 }
 
-const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs; 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+pub(crate) const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs; 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+
+fn shaders_ok_at(spirv: &Path, stamp_path: &Path, romfs: Option<(&Path, &Path)>) -> bool {
+    if !spirv.join("results.tsv").is_file() {
+        return false;
+    }
+    let stamp = fs::read_to_string(stamp_path).unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&stamp).unwrap_or_default();
+    v["complete"].as_bool() == Some(true)
+        && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
+        && romfs.is_none_or(|(want, base)| v["romfs"].as_str().is_some_and(|r| crate::dump::same_place(r, want, base)))
+        && v["no_float64"].as_bool().unwrap_or(false) == no_float64()
+}
 
 fn shaders_ok(p: &Paths) -> bool {
-    let stamp = fs::read_to_string(p.shader_stamp()).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&stamp).unwrap_or_default();
-    p.spirv().join("results.tsv").is_file()
-        && v["complete"].as_bool() == Some(true)
-        && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
-        && v["romfs"].as_str().is_some_and(|r| crate::dump::same_place(r, &p.romfs, &p.stamp_base()))
-        && v["no_float64"].as_bool().unwrap_or(false) == no_float64()
+    shaders_ok_at(&p.spirv(), &p.shader_stamp(), Some((&p.romfs, &p.stamp_base())))
+}
+
+/// Whether the release package in `game_dir` has its translated shaders (`shader_cache/spirv/results.tsv` and a current
+/// `shader_cache/setup.json`, matching `shaders_ok` without a `--game` romfs path to compare against).
+pub fn package_shaders_ok(game_dir: &Path) -> bool {
+    shaders_ok_at(&game_dir.join("shader_cache").join("spirv"), &game_dir.join("shader_cache").join("setup.json"), None)
 }
 
 /// The shaders are translated without 64-bit floats (the harness's --no-float64, as Ryujinx does on such GPUs) when this PC has an
 /// Intel GPU: the Arc A770 has no shaderFloat64 and lost the device on the first shader that used them (GitHub issue #45). Only the
 /// rounding of the game's few 64-bit integer conversions changes, so a PC that also has another GPU is translated this way too.
 /// FEFW_NO_FLOAT64=1 forces it on any GPU, =0 off. A stamp made the other way is not current, so Set up translates the shaders again.
-fn no_float64() -> bool {
+pub(crate) fn no_float64() -> bool {
     match std::env::var("FEFW_NO_FLOAT64").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
@@ -1692,6 +1704,39 @@ mod tests {
             package: Some(game.join("tools")),
             ..p.clone()
         }
+    }
+
+    #[test]
+    fn package_shaders_ok_requires_stamp_and_results() {
+        let (root, p) = portable_package("pkg-shaders");
+        let write_stamp = |complete: bool, version: u32, lower64: bool| {
+            let stamp = serde_json::json!({
+                "complete": complete, "translator_version": version, "romfs": "./dump/romfs", "crashed": 0, "no_float64": lower64,
+            });
+            fs::write(p.shader_stamp(), stamp.to_string()).unwrap();
+        };
+
+        assert!(!package_shaders_ok(&p.game_dir), "missing setup.json");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, no_float64());
+        assert!(package_shaders_ok(&p.game_dir));
+
+        write_stamp(false, SHADER_TRANSLATOR_VERSION, no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "incomplete setup.json");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION - 1, no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "stale translator_version");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, !no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "mismatched no_float64");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, no_float64());
+        fs::remove_file(p.spirv().join("results.tsv")).unwrap();
+        assert!(!package_shaders_ok(&p.game_dir), "missing spirv/results.tsv");
+
+        fs::remove_dir_all(p.game_dir.join("shader_cache")).unwrap();
+        assert!(!package_shaders_ok(&p.game_dir), "cleared shader_cache");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
