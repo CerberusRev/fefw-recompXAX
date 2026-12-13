@@ -358,6 +358,36 @@
             ]
         },
         {
+            "id": "ultrawide_hud",
+            "label": "Ultrawide HUD",
+            "help": "Moves gameplay HUD corners (minimap, date, controls, battle and world-map widgets) outward on an ultrawide output. 16:9 keeps everything centred (required for mouse-clicking corner HUD items); 21:9 caps 32:9 HUDs to 21:9; Full width pushes HUD corners to the edges. Menus, dialogue and movies stay 16:9.",
+            "group": "Display",
+            "advanced": true,
+            "defaults": {
+                "fefw/ultrawide_hud": "16:9"
+            },
+            "choices": [
+                {
+                    "label": "16:9 (centred, default)",
+                    "set": {
+                        "fefw/ultrawide_hud": "16:9"
+                    }
+                },
+                {
+                    "label": "21:9",
+                    "set": {
+                        "fefw/ultrawide_hud": "21:9"
+                    }
+                },
+                {
+                    "label": "Full width",
+                    "set": {
+                        "fefw/ultrawide_hud": "wide"
+                    }
+                }
+            ]
+        },
+        {
             "id": "fps_target",
             "label": "Gameplay frame rate",
             "help": "Real frames per second the game simulates and renders. 30 matches the console; 60 is smoother; 120 needs a fast CPU and a 120 Hz or higher display. With frame generation on, extra frames are inserted between these, so the displayed frame rate is higher.",

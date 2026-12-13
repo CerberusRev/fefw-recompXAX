@@ -15,6 +15,8 @@
 
 #include "nxrt/game.h"
 
+struct Ctx;
+
 void nxrt_register_game_fefw();
 void nxrt_register_game_fefw_core();
 void nxrt_register_game_fefw_data();
@@ -92,7 +94,9 @@ uint64_t filecache_budget_bytes();
 // fefw_wide.cpp: outputs wider than 16:9 ([fefw] ultrawide; hooks after Kompas9's ultrawide patch). res_install calls wide_install with
 // the output it gives the game; nothing is installed unless that output is wider than 16:9.
 std::string wide_mode();                             // [fefw] ultrawide: "auto" or "off"
+std::string wide_hud_mode();                         // [fefw] ultrawide_hud: "16:9", "21:9" or "wide"
 bool wide_aspect(int w, int h);                      // wider than 16:9 (by more than 1 %)
+float wide_hud_k(float out_k, const std::string& hud_mode);   // effective HUD width factor (1.0 .. out_k)
 void wide_install(uint64_t base, int out_w, int out_h);
 void wide_remove();
 void wide_output_fitted(int out_w, int out_h);       // the output was shrunk after wide_install, the same shape: what wide_info reports
@@ -100,11 +104,17 @@ struct WideInfo {
     bool active = false;
     int out_w = 0, out_h = 0;
     float k = 1.0f;                                  // the output's width over a 16:9 picture's of the same height
-    static constexpr int kCounters = 12;
+    float hud_k = 1.0f;                              // HUD width factor (1.0 = 16:9, up to k)
+    const char* hud_mode = "16:9";                   // active [fefw] ultrawide_hud mode
+    static constexpr int kCounters = 13;
     uint64_t counts[kCounters] = {};                 // times each hook did its work
     const char* names[kCounters] = {};
 };
 WideInfo wide_info();
+// Exposed for unit tests (test_fefw_wide.cpp): apply a HUD layout rule, run the Layout::Load hook, or run Hub_MiniMap scissor sync on synthetic memory.
+bool wide_apply_hud_layout_for_test(const char* layout_name, uint64_t root_pane, float hud_delta);
+bool wide_load_hook_for_test(::Ctx* c, uint64_t module_base, float hud_delta);
+bool wide_sync_minimap_for_test(uint64_t scissor_pane, float hud_delta);
 
 // fefw_mouse.cpp: the game's own Joy-Con 2 mouse controls, read for the log, the tests and the F1 menu
 struct MouseInfo {

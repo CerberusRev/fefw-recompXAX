@@ -86,6 +86,10 @@ fn canonical(key: &str, v: &str, handheld: bool) -> String {
     match (key, m.as_str()) {
         ("fefw/output", "console") if !handheld => "1440p".into(),
         ("fefw/output", "4k") => "2160p".into(),
+        ("fefw/ultrawide", "1") => "auto".into(),
+        ("fefw/ultrawide_hud", "" | "0" | "16_9" | "16x9") => "16:9".into(),
+        ("fefw/ultrawide_hud", "21_9" | "21x9") => "21:9".into(),
+        ("fefw/ultrawide_hud", "1" | "full" | "auto") => "wide".into(),
         ("fefw/render_ratio", "0") => "0.5".into(),
         ("fefw/shadow_size", "0") if !handheld => "2048".into(),
         ("fefw/quality", "console") if !handheld => "docked".into(),
@@ -166,6 +170,8 @@ mod tests {
         for (id, label) in [
             ("preset", "Medium (console)"),
             ("output", "1440p (console)"),
+            ("ultrawide", "Auto"),
+            ("ultrawide_hud", "16:9 (centred, default)"),
             ("fps_target", "30 fps (console)"),
             ("upscaler", "Built-in temporal (TAAU)"),
             ("render_ratio", "50% (Performance / console)"),
@@ -178,6 +184,7 @@ mod tests {
         assert!(!setting(&all, "preset").advanced);
         assert!(!setting(&all, "output").advanced);
         assert!(setting(&all, "ultrawide").advanced);
+        assert!(setting(&all, "ultrawide_hud").advanced);
         assert!(setting(&all, "quality").advanced);
         assert!(setting(&all, "npc_distance").advanced);
     }
@@ -211,6 +218,11 @@ mod tests {
         // frame_gen = 2 loads DLSS-G without generating frames, so it must stay distinct from enabled DLSS
         assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 2\n")), None);
         assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 1\n")), Some("NVIDIA DLSS (RTX 40 or newer)"));
+        assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = off\n")), Some("16:9 (centred, default)"));
+        assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = 21x9\n")), Some("21:9"));
+        assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = full\n")), Some("Full width"));
+        assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = 1\n")), Some("Full width"));
+        assert_eq!(held(setting(&all, "ultrawide_hud"), &Ini::parse("[fefw]\nultrawide_hud = bogus\n")), None);
         assert!(edits(preset, "No such", &Ini::parse("")).is_err());
     }
 

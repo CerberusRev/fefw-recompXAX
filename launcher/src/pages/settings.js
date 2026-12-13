@@ -33,6 +33,15 @@ function outputAllowsUltrawide(raw) {
   return wideAspect(w, h) || (w > 0 && h > 0 && w * 9 * 1.01 < h * 16);
 }
 
+/** Whether an [fefw] output value can be strictly wider than 16:9, so [fefw] ultrawide_hud affects it. */
+function outputAllowsWideHud(raw) {
+  const s = lowerOf(raw);
+  if (s === 'window') return true;
+  const m = s.match(/^(\d+)x(\d+)$/);
+  if (!m) return false;
+  return wideAspect(Number(m[1]), Number(m[2]));
+}
+
 /** Output pixel dimensions as the runtime fits them (fefw_res.cpp: window_output + res_fit_output), or null when dynamic/unknown. */
 function outputPixels(output, windowMode, windowSize, ultrawide, { handheld = false, wideMaxW = 5120 } = {}) {
   const s = lowerOf(output);
@@ -131,6 +140,17 @@ const TABS = [
           { id: 'ultrawide', type: 'toggle', label: 'settings.ultrawide.label', sec: 'fefw', key: 'ultrawide', def: 'auto', on: 'auto', off: 'off',
             onLabel: 'settings.ultrawide.auto', offLabel: 'settings.ultrawide.off', hint: 'settings.ultrawide.hint',
             lockedIf: (m) => !outputAllowsUltrawide(m.output) },
+          { id: 'ultrawide_hud', type: 'select', label: 'settings.ultrawideHud.label', sec: 'fefw', key: 'ultrawide_hud', def: '16:9',
+            normalize: (v) => {
+              const l = lowerOf(v);
+              if (['', 'off', '0', 'false', 'no', '16_9', '16x9'].includes(l)) return '16:9';
+              if (['21_9', '21x9'].includes(l)) return '21:9';
+              if (['full', 'auto', 'on', '1', 'true', 'yes'].includes(l)) return 'wide';
+              return l;
+            },
+            options: [['16:9', 'settings.ultrawideHud.16_9'], ['21:9', '21:9'], ['wide', 'settings.ultrawideHud.wide']],
+            hint: 'settings.ultrawideHud.hint',
+            lockedIf: (m) => !outputAllowsWideHud(m.output) || !m.ultrawide },
         ],
       },
       {
@@ -585,6 +605,9 @@ export async function render(el, ctx) {
     }
     if (f.id === 'ultrawide' && !outputAllowsUltrawide(model.output)) {
       out.push(`<span class="hint">${esc(t('settings.ultrawide.locked'))}</span>`);
+    }
+    if (f.id === 'ultrawide_hud' && (!outputAllowsWideHud(model.output) || !model.ultrawide)) {
+      out.push(`<span class="hint">${esc(t('settings.ultrawideHud.locked'))}</span>`);
     }
     if (f.id === 'frame_gen' && IS_LINUX && model.lsfg) {
       out.push(`<span class="hint">${esc(t('settings.frameGen.lsfgOverride'))}</span>`);
