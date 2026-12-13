@@ -638,15 +638,31 @@ uint32_t window_display_id() {
 bool move_to_display(int number) {
     if (!g_window) return false;
     const std::vector<SDL_DisplayID> ids = display_ids();
-    if (number < 1 || number > static_cast<int>(ids.size())) return false;
+    if (number < 1 || number > static_cast<int>(ids.size())) {
+        NXLOG_W(kTag, "move_to_display(%d): no such display (%d connected); the window stays where it is", number, static_cast<int>(ids.size()));
+        return false;
+    }
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];
     if (SDL_GetDisplayForWindow(g_window) == id) return true;
+    // [display] move_refocus (on by default): leaving fullscreen, moving to another display and re-entering fullscreen can leave the
+    // window without input focus on the new monitor. Raise the window after the move only if it had input focus beforehand, so a
+    // start-up move while the player is in another program does not steal focus.
+    static const bool refocus = config_get_bool("display", "move_refocus", true);
+    const bool had_focus = focused();
     const FullscreenMode mode = fullscreen_mode();
     if (mode != FullscreenMode::Windowed && !set_fullscreen(FullscreenMode::Windowed)) return false;
     const bool ok = SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(id), SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     if (!ok) NXLOG_W(kTag, "move_to_display(%d) failed: %s", number, SDL_GetError());
     SDL_SyncWindow(g_window);
     if (mode != FullscreenMode::Windowed) set_fullscreen(mode);
+    const bool raise = refocus && had_focus;
+    if (raise) {
+        if (!SDL_RaiseWindow(g_window)) NXLOG_W(kTag, "move_to_display(%d): raise failed: %s", number, SDL_GetError());
+        SDL_SyncWindow(g_window);
+    }
+    NXLOG_I(kTag, "move_to_display(%d): on display %d, mode %d, input focus %d -> %d, keyboard focus %s, raised %d", number, window_display(),
+            static_cast<int>(fullscreen_mode()), had_focus ? 1 : 0, focused() ? 1 : 0,
+            SDL_GetKeyboardFocus() == g_window ? "this window" : (SDL_GetKeyboardFocus() ? "another window" : "none"), raise ? 1 : 0);
     return ok;
 }
 

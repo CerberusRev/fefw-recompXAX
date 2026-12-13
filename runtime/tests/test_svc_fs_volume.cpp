@@ -292,6 +292,103 @@ NXTEST(journal_crash_inside_apply_rolls_forward) {
     CHECK_EQ(read_all(v, "/c"), std::string("3"));
 }
 
+// A path deleted and written again before the commit has a D and an F line; a commit stopped after its F was applied must not lose the
+// new file when it is run again at the next start (the D ran a second time over the file already moved in).
+NXTEST(journal_crash_after_recreate_moved_keeps_new_file) {
+    TempDir t("crash_recreate");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK(put(v, "/f", "old"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(put(v, "/tmp", "new"));
+        CHECK_EQ(v.delete_file("/f"), 0u);
+        CHECK_EQ(v.rename_file("/tmp", "/f"), 0u);     // a rename onto a deleted path keeps its tombstone: D f and F f
+        Volume::set_crash_point_for_tests(3);       // stop after two steps: D f, F f
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+        CHECK(stdfs::exists(t.p / "save.commit"));  // stopped before the end
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/f"), std::string("new"));
+    CHECK(!stdfs::exists(t.p / "save.commit"));
+}
+
+// The same for a folder deleted whole and made again with new files: the replay keeps what was moved and still removes the rest.
+NXTEST(journal_crash_after_folder_recreate_keeps_new_files) {
+    TempDir t("crash_redir");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/a", "A1"));
+        CHECK(put(v, "/d/b", "B1"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/a", "A2"));
+        Volume::set_crash_point_for_tests(4);       // stop after three steps: D d, M d, F d/a
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/d/a"), std::string("A2"));
+    uint32_t type;
+    CHECK_EQ(v.entry_type("/d/b", &type), rc::kPathNotFound);
+}
+
+// A read-only mount of a save that is also mounted writable reads the committed state and leaves the writable mount's
+// uncommitted writes alone (they shared the work folder's name, and the read-only mount removed it).
+NXTEST(journal_read_only_mount_keeps_pending_writes) {
+    TempDir t("romount");
+    Volume w(t.root("save"), true, false, 0);
+    CHECK(put(w, "/f", "base"));
+    CHECK_EQ(w.commit(), 0u);
+    CHECK(put(w, "/f", "pending", false));
+    {
+        Volume r(t.root("save"), true, true, 0);
+        CHECK(r.ok());
+        CHECK_EQ(read_all(r, "/f"), std::string("base"));
+    }
+    CHECK_EQ(read_all(w, "/f"), std::string("pending"));
+    CHECK_EQ(w.commit(), 0u);
+    std::ifstream in(t.p / "save" / "f", std::ios::binary);
+    std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(s, std::string("pending"));
+}
+
+// If an earlier commit partially applied (moving F d/a into committed storage) and then failed on another file, deleting /d after
+// the failure must NOT be cleared when the next commit finishes the earlier marker.
+NXTEST(journal_failed_commit_then_redelete_does_not_resurrect_folder) {
+    TempDir t("fail_redelete");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/old", "OLD"));
+        CHECK_EQ(v.commit(), 0u);
+
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/a", "A2"));
+        CHECK(put(v, "/z", "Z"));
+
+        // Block renaming work/z -> root/z with a non-empty directory at root/z so F d/a succeeds and F z fails.
+        stdfs::create_directories(t.p / "save" / "z" / "blocker");
+        CHECK(v.commit() != 0u);
+        CHECK(stdfs::exists(t.p / "save.commit"));
+        CHECK(stdfs::exists(t.p / "save" / "d" / "a"));
+
+        // Delete /d again after the failed commit, then clear the blocker and commit.
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        stdfs::remove_all(t.p / "save" / "z");
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(!stdfs::exists(t.p / "save.commit"));
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/z"), std::string("Z"));
+    uint32_t type = 0;
+    CHECK_EQ(v.entry_type("/d", &type), rc::kPathNotFound);
+    CHECK(!stdfs::exists(t.p / "save" / "d"));
+}
+
 NXTEST(journal_crash_before_decision_changes_nothing) {
     TempDir t("crash0");
     {

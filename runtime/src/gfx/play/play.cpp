@@ -487,6 +487,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
 
 [[noreturn]] void exit_process(int code, const char* verdict, const std::string& message) {
     nxrt::watchdog_stop();                          // saving the pipeline cache on exit can exceed watchdog_seconds; don't write a freeze report
+    nxrt::prof_sampler_stop();                      // flush sampling profiler output before TerminateProcess
     G& st = g();
     NXLOG_I(kTag, "ending the process (%s): %s", verdict, message.c_str());
     NXLOG_I("runtime", "session: %s", nxrt::session_stamp().c_str());
@@ -693,6 +694,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             }
             break;
         case EventType::WindowFocusLost:
+            NXLOG_I(kTag, "window lost the input focus (display %d)", platform::window_display());
             audio::set_muted(st.window && st.settings.audio.mute_unfocused);
             st.engine->release_all(now);
             st.mouse1 = false;
@@ -700,6 +702,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             mm::pointer().on_focus_lost();
             break;
         case EventType::WindowFocusGained:
+            NXLOG_I(kTag, "window has the input focus (display %d)", platform::window_display());
             audio::set_muted(false);
             st.limiter.reset_schedule();
             break;

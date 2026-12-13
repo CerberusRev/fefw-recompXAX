@@ -23,11 +23,11 @@ struct Img {
 
 struct State {
     bool after_eval = false;
-    Texture* captured = nullptr;      // this frame's copy is of this texture (before its first blended draw after the evaluation)
+    Ref<Texture> captured;            // this frame's copy is of this texture (before its first blended draw after the evaluation)
     int cap_tier = fgsel::kReject;    // what made it a candidate (fgsel::Tier)
     int next_tier = fgsel::kReject;   // what made the candidate fg_hudless_capture is called for
     VkExtent2D cap_size = {};
-    Texture* copied_to = nullptr;     // the window texture drawn after the capture (the game's copy of the captured picture into it)
+    Ref<Texture> copied_to;           // the window texture drawn after the capture (the game's copy of the captured picture into it)
     std::vector<Texture*> written;    // drawn without blending after the evaluation (the scene's passes)
     std::vector<Texture*> window;     // the textures of the window last presented
     fgsel::Fmt window_fmt;            // the formats of the window texture last presented
@@ -42,7 +42,7 @@ struct State {
     bool told_first = false, told_miss = false;
 };
 State& st() {
-    static State s;
+    static State& s = *new State();   // never destroyed: its texture references must not be dropped during static destruction at DLL detach
     return s;
 }
 
@@ -133,10 +133,10 @@ void fg_note_eval(VkExtent2D eval_size) {
 bool fg_hudless_candidate(Texture* t, bool blended) {
     State& s = st();
     if (!s.after_eval || !t) return false;
-    if (s.captured && t != s.captured && is_window_texture(s, t)) {
+    if (s.captured && t != s.captured.get() && is_window_texture(s, t)) {
         // the game's copy of the captured picture into the window texture, after it was captured: not another candidate, and no draw into
         // the window after it either (its textels then hold the picture with its UI)
-        if (!s.copied_to) s.copied_to = t;
+        if (!s.copied_to) s.copied_to = Ref<Texture>::share(t);
         return false;
     }
     if (!blended) {
@@ -153,7 +153,7 @@ bool fg_hudless_candidate(Texture* t, bool blended) {
     sc.shown_w = s.shown.width;
     sc.shown_h = s.shown.height;
     sc.known_good = s.known_good;
-    sc.copied = s.copied_to != nullptr;
+    sc.copied = static_cast<bool>(s.copied_to);
     fgsel::Look look;
     look.id = t->id;
     look.w = e.width;
@@ -185,7 +185,7 @@ bool fg_hudless_candidate(Texture* t, bool blended) {
 void fg_hudless_capture(Frame& f, Texture* t) {
     State& s = st();
     if (copy_texture(s, f, t)) {
-        s.captured = t;
+        s.captured = Ref<Texture>::share(t);   // held until present: the game may finalize it before then (its id is read there)
         s.cap_tier = s.next_tier;
         const VkExtent3D e = tex_image_extent(t, 0);
         s.cap_size = VkExtent2D{e.width, e.height};
@@ -204,8 +204,8 @@ void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, 
     }
     if (presented && tex_gpu(presented)) s.window_fmt = fmt_of(presented);
     const bool eval = s.after_eval;
-    Texture* cap = s.captured;
-    Texture* copied = s.copied_to;
+    const Ref<Texture> cap = std::move(s.captured);
+    const Ref<Texture> copied = std::move(s.copied_to);
     const VkExtent2D cap_size = s.cap_size;
     if (presented && tex_gpu(presented)) {   // what the next frame's selection compares a candidate's size against
         const VkExtent3D pe = tex_image_extent(presented, 0);
@@ -214,7 +214,8 @@ void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, 
         s.shown = VkExtent2D{cropped ? static_cast<uint32_t>(crop[2]) : pe.width, cropped ? static_cast<uint32_t>(crop[3]) : pe.height};
     }
     s.after_eval = false;
-    s.captured = s.copied_to = nullptr;
+    s.captured = Ref<Texture>();
+    s.copied_to = Ref<Texture>();
     s.cap_tier = fgsel::kReject;
     s.cap_size = VkExtent2D{};
     s.eval_size = VkExtent2D{};
@@ -232,8 +233,8 @@ void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, 
     };
     // the captured picture is the presented one, or was drawn into it whole (the size of the window's crop)
     const uint32_t shown_w = s.shown.width, shown_h = s.shown.height;
-    const bool direct = cap && cap == presented;
-    const bool via_copy = cap && copied == presented && cap_size.width == shown_w && cap_size.height == shown_h;
+    const bool direct = cap && cap.get() == presented;
+    const bool via_copy = cap && copied.get() == presented && cap_size.width == shown_w && cap_size.height == shown_h;
     s.known_good = fgsel::next_known_good(s.known_good, cap ? cap->id : 0u, direct, via_copy);
     if (!direct && !via_copy) {
         ++(cap ? s.not_shown : s.no_capture);

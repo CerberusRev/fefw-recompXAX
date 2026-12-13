@@ -223,7 +223,8 @@ void collect_threads(std::vector<ThreadDump>& out) {
         uint64_t frames[kMaxFrames];
         size_t n = 0;
         const bool got = GetThreadContext(h, &tc) != 0;
-        if (got) n = detail::capture_stack(&tc, frames, kMaxFrames);
+        bool walk_faulted = false;   // a frame the walk could not read: the dump keeps the frames before it
+        if (got) n = detail::capture_stack_guarded(h, &tc, frames, kMaxFrames, &walk_faulted);
         bool have_guest = false;
         uint64_t glr = 0, gsp = 0, gfp = 0;
         if (got && d.rec.ctx) {
@@ -234,6 +235,8 @@ void collect_threads(std::vector<ThreadDump>& out) {
             have_guest = true;
         }
         ResumeThread(h);  // resumed before anything else touches the thread's data
+        // logged only now: the suspended thread may have held the log's lock
+        if (walk_faulted) NXLOG_W("watchdog", "stack walk of thread %s faulted after %zu frames: its stack is cut short", d.rec.name.c_str(), n);
         if (!got) {
             d.status = Status::NoContext;
             continue;

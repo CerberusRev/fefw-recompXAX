@@ -317,6 +317,7 @@ void flush_files(State& s) {
 }
 
 void default_exit(int code) {
+    prof_sampler_stop();
     log_flush();
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
 }

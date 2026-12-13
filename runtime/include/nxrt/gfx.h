@@ -270,7 +270,7 @@ public:
 
     // Runs fn on a command buffer of a transient pool, submits it and waits for it (uploads, tests).
     bool submit_once(const std::function<void(VkCommandBuffer)>& fn);
-    void wait_idle();
+    VkResult wait_idle();   // vkDeviceWaitIdle's result (VK_ERROR_DEVICE_LOST after a driver reset)
 
     void set_name(VkObjectType type, uint64_t handle, const char* name);     // VK_EXT_debug_utils, no-op without it
 
