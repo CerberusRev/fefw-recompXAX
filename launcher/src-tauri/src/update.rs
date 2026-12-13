@@ -31,6 +31,8 @@ const PACKAGE: (&str, &str, [&str; 4]) =
     ("-linux-x64.tar.gz", "Linux", ["fefw-launcher.AppImage", "fefw_rt.dll", "tools/build/fefw_build.py", "tools/python/bin/python3"]);
 const AGENT: &str = "fefw-launcher";
 pub const CANCELLED: &str = "Update cancelled.";
+/// What a check or an update answers when RecompLauncher started us: it installs and updates the game itself.
+pub const MANAGED: &str = "RecompLauncher installs and updates this game.";
 const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
@@ -345,7 +347,19 @@ fn check_against(current: &str, rel: Release, channel: Channel, package: bool, b
     Check { current: current.to_string(), latest: Some(rel), newer, downgrade, package }
 }
 
+/// Whether RecompLauncher started us (it sets RECOMPLAUNCHER=1 in what it starts): no update check and no update of our own then.
+pub fn managed() -> bool {
+    managed_by(std::env::var("RECOMPLAUNCHER").ok().as_deref())
+}
+
+fn managed_by(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 pub fn check(current: &str, channel: Channel, package: bool) -> Result<Check, String> {
+    if managed() {
+        return Err(MANAGED.into());
+    }
     let rel = latest(channel)?;
     Ok(check_against(current, rel, channel, package, BUILD_ID.is_some()))
 }
@@ -398,6 +412,9 @@ impl Run<'_> {
     }
 
     pub fn run(&self, rel: &Release) -> Result<Status, String> {
+        if managed() {
+            return Err(MANAGED.into());
+        }
         if rel.sha256.len() != 64 {
             return Err(
                 "GitHub lists no checksum for this download, so it cannot be verified. Download the package from the release page instead.".into()
@@ -762,6 +779,14 @@ pub fn cleanup(install: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recomplauncher_updates_the_game_itself() {
+        assert!(managed_by(Some("1")));
+        assert!(!managed_by(None), "started any other way: as before");
+        assert!(!managed_by(Some("")));
+        assert!(!managed_by(Some("0")));
+    }
 
     #[test]
     fn validates_asset_urls() {
