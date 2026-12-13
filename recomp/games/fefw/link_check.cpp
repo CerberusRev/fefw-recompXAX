@@ -24,6 +24,9 @@ int nx_site_midhook(Ctx *, uint64_t) { std::abort(); }
 int nx_hook_entry(Ctx *, uint64_t) { std::abort(); }
 void stx_diag(Ctx *, uint64_t, uint64_t, uint64_t, uint64_t, int) {}
 void nx_catch_call(Ctx *, void (*)(Ctx *, uint64_t)) { std::abort(); }
+void nx_hle_zstd_multiframe(Ctx *, void (*)(Ctx *)) { std::abort(); }
+void nx_hle_cull_view_box(Ctx *, void (*)(Ctx *)) { std::abort(); }
+void nx_hle_cull_cylinder_box(Ctx *, void (*)(Ctx *)) { std::abort(); }
 
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
 extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_subsdk1_abi, nxmod_subsdk2_abi, nxmod_rtld_abi;

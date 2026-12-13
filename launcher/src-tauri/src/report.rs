@@ -1132,6 +1132,7 @@ fn safe_ini_settings(ini: &Ini) -> BTreeMap<String, String> {
     const ALLOW: &[(&str, &str)] = &[
         ("fefw", "output"),
         ("fefw", "ultrawide"),
+        ("fefw", "ultrawide_hud"),
         ("fefw", "fps60"),
         ("fefw", "fps120"),
         ("fefw", "smooth_step"),

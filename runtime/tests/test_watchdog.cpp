@@ -9,9 +9,11 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/symbols.h"
+#include "../src/diag/stackwalk.h"
 
 #include <windows.h>
 #include <intrin.h>
+#include <malloc.h>
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +32,18 @@ using namespace std::chrono;
 
 // A busy host function the dump must name (symbolised through the linker map).
 extern "C" __declspec(noinline) void watchdog_test_spin(volatile bool* stop) {
+    while (!*stop) _mm_pause();
+}
+
+// Dynamic _alloca (size loaded through volatile so ThinLTO cannot fold it to a fixed RSP frame) forces an x64 frame register (RBP)
+// in unwind metadata so tests can aim RtlVirtualUnwind at an unmapped address or a PAGE_GUARD page while keeping RSP inside the
+// thread's real stack bounds.
+extern "C" __declspec(noinline) void watchdog_test_frameptr(const volatile size_t* sz, volatile void** sink, std::atomic<bool>* ready,
+                                                            volatile bool* stop) {
+    volatile char* buf = static_cast<volatile char*>(_alloca(*sz));
+    buf[0] = 0x5A;
+    *sink = const_cast<char*>(buf);
+    ready->store(true, std::memory_order_release);
     while (!*stop) _mm_pause();
 }
 
@@ -691,4 +705,114 @@ NXTEST(deferred_delete_retries_after_lock_release) {
     nxrt::watchdog_stop();
     CHECK_MSG(!file_exists(rep), "deferred freeze report was not removed after lock release");
     std::remove(rep.c_str());
+}
+
+NXTEST(capture_stack_guarded_bounds_and_suspended_thread) {
+    CHECK(!nxrt::stack_walk_faulting());
+    Worker w("guarded-walk");
+    w.spin = true;
+    w.start();
+    CHECK(wait_for([&] { return w.ready.load(); }, 2000));
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                          GetThreadId(static_cast<HANDLE>(w.th.native_handle())));
+    REQUIRE(h != nullptr);
+
+    // Real suspended thread walk stays inside its TEB stack bounds without faulting.
+    REQUIRE(SuspendThread(h) != static_cast<DWORD>(-1));
+    CONTEXT tc{};
+    tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    const bool got = GetThreadContext(h, &tc) != 0;
+    uint64_t frames[32] = {};
+    bool faulted = true;
+    size_t n = 0;
+    if (got) n = nxrt::detail::capture_stack_guarded(h, &tc, frames, 32, &faulted);
+
+    // Out-of-bounds RSP (e.g. switched/corrupt stack pointer) returns Rip only without touching memory.
+    CONTEXT bad = tc;
+    bad.Rip = 0x12345678ull;
+    bad.Rsp = 0x1000ull;
+    uint64_t bad_frames[8] = {};
+    bool bad_faulted = true;
+    const size_t bad_n = nxrt::detail::capture_stack_guarded(h, &bad, bad_frames, 8, &bad_faulted);
+
+    // Zero Rip with out-of-bounds RSP returns 0 frames; max == 0 returns 0 frames.
+    bad.Rip = 0;
+    bool zero_faulted = true;
+    const size_t zero_n = nxrt::detail::capture_stack_guarded(h, &bad, bad_frames, 8, &zero_faulted);
+    const size_t empty_n = nxrt::detail::capture_stack_guarded(h, &tc, bad_frames, 0, &zero_faulted);
+
+    ResumeThread(h);
+    CloseHandle(h);
+    w.join();
+
+    CHECK(got);
+    CHECK(n >= 1);
+    CHECK(!faulted);
+    CHECK_EQ(bad_n, 1u);
+    CHECK_EQ(bad_frames[0], 0x12345678ull);
+    CHECK(!bad_faulted);
+    CHECK_EQ(zero_n, 0u);
+    CHECK_EQ(empty_n, 0u);
+    CHECK(!nxrt::stack_walk_faulting());
+}
+
+NXTEST(capture_stack_guarded_recovers_av_and_restores_page_guard) {
+    CHECK(!nxrt::stack_walk_faulting());
+    volatile size_t sz = 64;
+    volatile void* sink = nullptr;
+    std::atomic<bool> ready{false};
+    volatile bool stop = false;
+    std::thread th([&] { watchdog_test_frameptr(&sz, &sink, &ready, &stop); });
+    CHECK(wait_for([&] { return ready.load(std::memory_order_acquire); }, 2000));
+
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                          GetThreadId(static_cast<HANDLE>(th.native_handle())));
+    REQUIRE(h != nullptr);
+
+    void* guard_page = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+    REQUIRE(guard_page != nullptr);
+
+    REQUIRE(SuspendThread(h) != static_cast<DWORD>(-1));
+    CONTEXT tc{};
+    tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    const bool got = GetThreadContext(h, &tc) != 0;
+
+    // 1. Valid starting stack bounds, but corrupt frame pointer -> EXCEPTION_ACCESS_VIOLATION inside RtlVirtualUnwind.
+    CONTEXT av = tc;
+    av.Rbp = 0x1000ull;   // inside the unmapped NULL guard zone, safe against small negative offsets
+    uint64_t av_frames[16] = {};
+    bool av_faulted = false;
+    const size_t av_n = got ? nxrt::detail::capture_stack_guarded(h, &av, av_frames, 16, &av_faulted) : 0;
+    const bool av_flag_after = nxrt::stack_walk_faulting();
+
+    // 2. Valid starting stack bounds, but frame pointer points into a PAGE_GUARD page -> STATUS_GUARD_PAGE_VIOLATION + restore.
+    CONTEXT gp = tc;
+    gp.Rbp = reinterpret_cast<DWORD64>(guard_page) + 0x800ull;
+    uint64_t gp_frames[16] = {};
+    bool gp_faulted = false;
+    const size_t gp_n = got ? nxrt::detail::capture_stack_guarded(h, &gp, gp_frames, 16, &gp_faulted) : 0;
+    const bool gp_flag_after = nxrt::stack_walk_faulting();
+
+    ResumeThread(h);
+    CloseHandle(h);
+    stop = true;
+    th.join();
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    const bool q_ok = VirtualQuery(guard_page, &mbi, sizeof mbi) == sizeof mbi;
+    VirtualFree(guard_page, 0, MEM_RELEASE);
+
+    CHECK(got);
+    CHECK(av_faulted);
+    CHECK(av_n >= 1);
+    CHECK_EQ(av_frames[0], av.Rip);
+    CHECK(!av_flag_after);
+
+    CHECK(gp_faulted);
+    CHECK(gp_n >= 1);
+    CHECK_EQ(gp_frames[0], gp.Rip);
+    CHECK(!gp_flag_after);
+    CHECK(q_ok);
+    CHECK((mbi.Protect & PAGE_GUARD) != 0);
+    CHECK(!nxrt::stack_walk_faulting());
 }

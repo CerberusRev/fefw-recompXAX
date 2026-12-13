@@ -289,8 +289,8 @@ bool lazy_fault_handled(uint64_t kind, uint64_t a) {
 }
 
 LONG CALLBACK lazy_fault(EXCEPTION_POINTERS* ep) {
-    if (!g_lazy.load(std::memory_order_relaxed) || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        ep->ExceptionRecord->NumberParameters < 2)
+    if (!g_lazy.load(std::memory_order_relaxed) || nxrt::stack_walk_faulting() ||
+        ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     const DWORD last = GetLastError();   // the interrupted code may be about to read it
     const bool ok = lazy_fault_handled(ep->ExceptionRecord->ExceptionInformation[0], ep->ExceptionRecord->ExceptionInformation[1]);

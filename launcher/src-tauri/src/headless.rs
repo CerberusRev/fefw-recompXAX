@@ -464,10 +464,29 @@ fn output_allows_ultrawide(raw: &str) -> bool {
     }
 }
 
+/// Whether `[fefw] output` can be strictly wider than 16:9 (so `[fefw] ultrawide_hud` has an effect).
+fn output_allows_wide_hud(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "window" => true,
+        _ => s
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)))
+            .is_some_and(|(w, h)| w > 0.0 && h > 0.0 && w * 9.0 > h * 16.0 * 1.01),
+    }
+}
+
+fn ultrawide_enabled(ini: &Ini) -> bool {
+    !ini.get("fefw", "ultrawide").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+}
+
 fn disabled_reason_for(id: &str, cfg: &Config, ini: &Ini) -> Option<&'static str> {
     match id {
         "ultrawide" if !output_allows_ultrawide(&ini.get("fefw", "output").unwrap_or_default()) => {
             Some("Only applies to ultrawide outputs (21:9, 32:9, or a wide window).")
+        }
+        "ultrawide_hud" if !output_allows_wide_hud(&ini.get("fefw", "output").unwrap_or_default()) || !ultrawide_enabled(ini) => {
+            Some("Needs Ultrawide on with an ultrawide output (21:9, 32:9, or a wide window).")
         }
         "frame_gen" if cfg!(target_os = "linux") && cfg.lsfg => {
             Some("Turned off automatically while LSFG-VK frame generation is enabled in the launcher.")
@@ -1188,6 +1207,12 @@ mod tests {
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 1440p\n")).is_some());
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 1920x1200\n")).is_none());
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\n")).is_none());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = 1440p\n")).is_some());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = 1920x1200\n")).is_some());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\nultrawide = off\n")).is_some());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\nultrawide = 0\n")).is_some());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\n")).is_none());
+        assert!(disabled_reason_for("ultrawide_hud", &cfg, &Ini::parse("[fefw]\noutput = window\n")).is_none());
         assert_eq!(disabled_reason_for("frame_gen", &cfg, &Ini::parse("")).is_some(), cfg!(target_os = "linux"));
         assert!(disabled_reason_for("frame_gen", &Config::default(), &Ini::parse("")).is_none());
     }

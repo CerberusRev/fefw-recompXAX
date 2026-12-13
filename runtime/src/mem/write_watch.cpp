@@ -9,6 +9,7 @@
 // and its protection change together as seen by everybody else (no page ends up read-only without its bit, or armed and writable). Regions are
 // published in stable, dynamically appended slot blocks. Readers count themselves in g_busy while looking at a region;
 // region_destroy takes the region out of the table, then waits for that count to drop.
+#include "nxrt/diag.h"
 #include "nxrt/write_watch.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -451,7 +452,7 @@ bool guarded_at(uint64_t addr) {
 void drop_guard(uint64_t addr, uint64_t size);   // below
 
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
-    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (!ep || !ep->ExceptionRecord || nxrt::stack_walk_faulting()) return EXCEPTION_CONTINUE_SEARCH;   // the walk's own fault
     const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     const ULONG_PTR kind = rec->ExceptionInformation[0];     // 0 read, 1 write, 8 execute

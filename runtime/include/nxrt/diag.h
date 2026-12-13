@@ -32,6 +32,9 @@ std::vector<ThreadRecord> diag_threads();      // snapshot of the registry (name
 // Like diag_threads, but every host_handle is a private duplicate made under the registry lock, so a thread that unregisters meanwhile cannot
 // close it under the caller. The caller must pass the vector to diag_threads_release when done.
 std::vector<ThreadRecord> diag_threads_dup();
+// True on a thread that is walking another (suspended) thread's stack (diag/stackwalk.cpp): a fault there is the walk's own, caught by
+// it. The runtime's vectored fault handlers pass it on untouched, since the suspended thread may hold the locks they take.
+bool stack_walk_faulting();
 void diag_threads_release(std::vector<ThreadRecord>& recs);   // closes the duplicates and clears the vector
 
 // ---- recent files ------------------------------------------------------------------------------------------------------

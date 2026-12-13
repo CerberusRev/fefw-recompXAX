@@ -2400,9 +2400,10 @@ void schedule_residency_compact(int os_pct, int residency_percent, bool pressure
     if (ds.draining_pools == 0) return;
 
     std::unordered_set<const Texture*> local_reg;
+    std::vector<Ref<Texture>> local_keep;
     const std::unordered_set<const Texture*>* reg = existing_reg;
     if (!reg) {
-        pool_registered_textures(local_reg);
+        pool_registered_textures(local_reg, &local_keep);
         reg = &local_reg;
     }
     std::vector<Texture*> texs;
@@ -2457,7 +2458,8 @@ void tex_residency_tick(Frame& f) {
     if (counters().textures_failed.load(std::memory_order_relaxed) > 0) {
         const uint32_t pnow = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
         std::unordered_set<const Texture*> reg;
-        pool_registered_textures(reg);
+        std::vector<Ref<Texture>> keep;
+        pool_registered_textures(reg, &keep);
         int n = 0;
         for (const Texture* ct : reg) {
             const TexGpu* g = ct->gpu;
@@ -2504,9 +2506,16 @@ void tex_residency_tick(Frame& f) {
     const uint64_t want_os =
         os_pct >= os_trigger ? std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(os_pct - cfg.percent + 5), 512ull << 20) : 0;
     std::unordered_set<const Texture*> reg;
-    pool_registered_textures(reg);
+    std::vector<Ref<Texture>> keep;
+    pool_registered_textures(reg, &keep);
+    // A texture whose GPU transcode is still queued keeps its levels: the transcode's regions and copies were planned for them, so
+    // demoting it would either cancel the pending transcode or drop levels while it waits.
+    std::unordered_set<const Texture*> transcoding;
+    if (astc_gpu_work()) astc_gpu_pending_textures(transcoding);
     std::vector<Texture*> cand_tex;
     std::vector<ResidCandidate> cand;
+    int held = 0;
+    static uint64_t held_total = 0;
     for (const Texture* ct : reg) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
@@ -2519,6 +2528,7 @@ void tex_residency_tick(Frame& f) {
         }
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
+        if (!transcoding.empty() && transcoding.count(ct)) { ++held; continue; }   // idle enough, but its transcode has not landed
         uint32_t k = 0;
         while (k + 1 < g->levels && std::max(level_extent(g->base, k).width, level_extent(g->base, k).height) > static_cast<uint32_t>(cfg.dim)) ++k;
         const uint64_t kept = k > 0 ? std::max<uint64_t>(g->est_bytes >> (2 * k), 1) : g->est_bytes;
@@ -2564,13 +2574,19 @@ void tex_residency_tick(Frame& f) {
         }
     }
     schedule_residency_compact(os_pct, cfg.percent, true, &reg);
+    held_total += static_cast<uint64_t>(held);
     // one line a round (a look that demoted something) for the first 40, then every 50th: the totals count the rounds not logged too
     static uint64_t rounds = 0, total_n = 0, total_bytes = 0;
-    if (!n) return;
-    ++rounds;
-    total_n += static_cast<uint64_t>(n);
-    total_bytes += freed;
-    if (rounds > 40 && rounds % 50 != 0) return;
+    static uint32_t held_logged_ms = 0;   // a look that only kept textures logs at most every 10 s (it can repeat every present over the line)
+    const bool held_only = !n && held && (held_logged_ms == 0 || now - held_logged_ms >= 10000u);
+    if (held_only) held_logged_ms = now ? now : 1;
+    if (!n && !held_only) return;
+    if (n) {
+        ++rounds;
+        total_n += static_cast<uint64_t>(n);
+        total_bytes += freed;
+        if (rounds > 40 && rounds % 50 != 0) return;
+    }
     constexpr double kMiB = 1024.0 * 1024.0;
     const double budget_gib = static_cast<double>(budget) / (1024.0 * kMiB);
     char use[128];
@@ -2581,10 +2597,13 @@ void tex_residency_tick(Frame& f) {
     char blk[96] = "";
     if (emptied_blocks > 0)
         std::snprintf(blk, sizeof blk, ", %u blocks emptied (%.0f MB to OS)", emptied_blocks, static_cast<double>(emptied_os_bytes) / kMiB);
-    NXLOG_I(kTag, "residency: %s: %d of %zu candidates unused for %u s and more demoted (%.0f MB given back%s)%s; round %llu, %llu demotions (%.0f MB) so far, "
-                  "%zu textures demoted now%s", use, n, cand.size(), idle_ms / 1000, static_cast<double>(freed) / kMiB, blk, urgent ? " [urgent]" : "",
+    char held_buf[96] = "";
+    if (held > 0 || held_total > 0)
+        std::snprintf(held_buf, sizeof held_buf, "; %d kept for a pending transcode, %llu times in all", held, static_cast<unsigned long long>(held_total));
+    NXLOG_I(kTag, "residency: %s: %d of %zu candidates unused for %u s and more demoted (%.0f MB given back%s%s)%s; round %llu, %llu demotions (%.0f MB) so far, "
+                  "%zu textures demoted now%s", use, n, cand.size(), idle_ms / 1000, static_cast<double>(freed) / kMiB, blk, held_buf, urgent ? " [urgent]" : "",
             static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(total_n), static_cast<double>(total_bytes) / kMiB, g_demoted.size(),
-            rounds == 40 ? "; from here on only every 50th round is logged" : "");
+            (n && rounds == 40) ? "; from here on only every 50th round is logged" : "");
 }
 
 // Once per present: the demoted textures a draw used again (everything once the marks are incomplete) are made whole, the most recently
@@ -3524,7 +3543,8 @@ void tex_load_uploads(Frame& f) {
     if (budget_ms <= 0 || !nxrt::frame_limiter_loading()) return;
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
     std::unordered_set<const Texture*> reg;
-    pool_registered_textures(reg);
+    std::vector<Ref<Texture>> keep;
+    pool_registered_textures(reg, &keep);
     uint64_t n = 0;
     uint32_t scanned = 0;
     for (const Texture* ct : reg) {

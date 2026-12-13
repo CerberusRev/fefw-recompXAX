@@ -37,6 +37,14 @@
 //                1920x1080 layout pixels: every vertex a batch pushed gets the same x at the batch's end, so they stay on the map picture.
 //   movies       the movie draw (0x1904aa0) clears the target to opaque black and draws into the centred 16:9 viewport; a midhook in
 //                front of its tail-called draw draws, puts the viewport back to the whole target and returns.
+//   wide HUD     opt-in ([fefw] ultrawide_hud = 16:9 | 21:9 | wide, default 16:9): when Layout::Load (0x1389280) calls SetProjectionMtx
+//                (0x5769d0 -> kProjSet, lr = 0x1389e9c), the layout's RootPane is already built and its .bflyt name sits on Layout::Load's
+//                frame (x29 - 0x30). Curated gameplay HUD layouts (Hub, Battle, Command Battle, Gmap, Header/Footer) have their corner
+//                panes pushed outward by delta = 960 * (hud_k - 1) in layout units (using RootPane translate for single-corner layouts,
+//                direct child translate for static multi-corner layouts, or RootPane size + parent_h_origin for .bflan-animated multi-
+//                corner children). Hub_MiniMap toggles between corner HUD and centred enlarged map in C++ (0x1926ec0), so its RootPane
+//                offset is synced from N_Top's x inside hook_scissor on its unique RootPane/N_Top/S_Scissor pane. Menus, world map art,
+//                dialogue and title screens stay at 16:9. (This port's own; no extra hook sites needed.)
 // Outputs narrower than 16:9 are not widened: fefw_res.cpp fits the output to 16:9 inside them and the window letterboxes it. Wider than
 // 3840 (the game's window textures; 5120x1440) fefw_res.cpp raises their size, up to 5120 wide.
 #include "fefw_game.h"
@@ -46,6 +54,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -69,13 +78,21 @@ constexpr uint64_t kCameraUpdate = 0xb51440;      // after the prologue of 0xb51
 constexpr uint64_t kCamType = 0xc;                // u32: 0 = the perspective cameras the patch widens
 constexpr uint64_t kCamAspect = 0x70;             // f32 x2: aspect numerator, denominator (16, 9)
 constexpr uint64_t kProjSet = 0x576a10;           // `ret` of 0x5769d0: x0 + 0x10 = the 4x4 just copied (row major)
+constexpr uint64_t kLayoutLoadProjRet = 0x1389e9c;   // return address in Layout::Load (0x1389280) after its `bl 0x5769d0`
+constexpr uint64_t kLayoutDrawInfoOff = 0x100;    // nn::ui2d::DrawInfo inside the game's 0x9a0-byte layout wrapper
+constexpr uint64_t kLayoutRootPaneOff = 0xb0;     // nn::ui2d::Layout::m_pRootPane inside the layout wrapper (x19 + 176)
+constexpr uint64_t kLayoutLoadNameFpOff = 0x30;   // libc++ std::string (<name>.bflyt) on Layout::Load's stack frame (x29 - 48)
 constexpr uint64_t kPictureCalc = 0x595784;       // nn::ui2d Picture::Calculate (0x595740) after its LoadMtx: x19 = the pane, x20 = the draw info
 [[maybe_unused]] constexpr uint64_t kWindowCalc = 0x5af0b8;   // nn::ui2d Window::Calculate (0x5af080): every full-width Window seen is a
                                                   // framed panel (see widen_pane), so this site in main.sites is no longer hooked; removing it
                                                   // would need a re-lift and an oracle re-lock
 constexpr uint64_t kDrawModelView = 0x80;         // in the draw info: 3x4, the model-view of the pane being calculated
+constexpr uint64_t kPaneChildSentinel = 0x20;     // nn::ui2d::Pane::m_ChildList sentinel (first node at +0x28; each node is child + 0x08)
+constexpr uint64_t kPaneTranslate = 0x30;         // f32 x, y, z
 constexpr uint64_t kPaneSize = 0x50;              // f32 w, h
-constexpr uint64_t kPaneBase = 0x5b;              // u8: base position, bits 0-1 horizontal (0 centre, 1 left, 2 right)
+constexpr uint64_t kPaneFlag = 0x58;              // u8: bit 0 visible, bit 4 (0x10) dirty / needs matrix recalculation
+constexpr uint8_t kPaneFlagDirty = 0x10;
+constexpr uint64_t kPaneBase = 0x5b;              // u8: base position, bits 0-1 self H, bits 4-5 parent H (0 centre, 1 left, 2 right)
 constexpr uint64_t kPaneGlbMtx = 0x70;            // 3x4 row major
 constexpr uint64_t kPaneParent = 0x18;            // nn::ui2d::Pane*: the parent (null at the root)
 constexpr uint64_t kPaneName = 0xb0;              // char[24 + 1] (0x56fd88 compares it with "RootPane" while walking up through +0x18)
@@ -133,11 +150,13 @@ constexpr uint32_t kInv960 = 0x3a888889;          // 1/960: a 1920 wide ortho
 constexpr uint32_t kInv540 = 0x3af2b9d6;          // 1/540: 1080 high
 constexpr uint32_t kOne = 0x3f800000;
 
-enum Counter { kCCamera, kCUi, kCBackdrop, kCScissor, kCMarker, kCEdge, kCFxOrtho, kCFxScissor, kCMovie, kCStatGraph, kCMapRoutes, kCSpot, kCCount };
+enum Counter { kCCamera, kCUi, kCBackdrop, kCScissor, kCMarker, kCEdge, kCFxOrtho, kCFxScissor, kCMovie, kCStatGraph, kCMapRoutes, kCSpot, kCHud, kCCount };
 constexpr const char* kCounterNames[kCCount] = {"camera",     "UI projection", "full-width pane",   "list scissor", "world marker",
                                                "off-screen marker", "2D effect", "2D effect scissor", "movie", "stat chart",
-                                               "map batch", "map spot"};
+                                               "map batch", "map spot", "wide HUD"};
 static_assert(kCCount == WideInfo::kCounters, "fefw_game.h WideInfo::kCounters");
+
+constexpr float kHud21By9MaxK = 43.0f / 32.0f;    // 3440x1440 (43:18) over 16:9: fills 2560x1080 & 3440x1440, caps 32:9 to 21:9
 
 struct Wide {
     uint64_t base = 0x7100000000ull;
@@ -145,6 +164,11 @@ struct Wide {
     int out_w = 0, out_h = 0;
     float k = 1.0f;
     float inv_k = 1.0f;
+    float hud_k = 1.0f;
+    float hud_delta = 0.0f;         // 960 * (hud_k - 1): outward edge shift in 1920x1080 layout units
+    const char* hud_mode = "16:9";
+    bool hud_enabled = false;
+    bool hud_log_all = false;
     uint32_t ui_scale = 0;          // the bits of 1/(960k) written into UI projections
     float cam_aspect_num = 16.0f;   // 9 * w / h
     std::vector<uint32_t> hooks;
@@ -209,7 +233,181 @@ void hook_camera(::Ctx* c, uint64_t, void*) {
     if (first(kCCamera)) NXLOG_I(kTag, "ultrawide: camera 0x%llx aspect 16:9 -> %.3f:9", static_cast<unsigned long long>(cam), w.cam_aspect_num);
 }
 
-// ---- UI projection and the scissor pane ---------------------------------------------------------------------------------------------------
+// ---- UI projection, wide HUD and the scissor pane -----------------------------------------------------------------------------------------
+// The pane's name (nn::ui2d keeps it inline, at most 24 characters), compared with a C string.
+bool pane_named(uint64_t pane, const char* name) {
+    if (!pane) return false;
+    const char* n = reinterpret_cast<const char*>(pane + kPaneName);
+    return std::strncmp(n, name, 24) == 0;
+}
+
+bool read_libcxx_string(uint64_t addr, std::string* out) {
+    if (!addr || !mem::is_mapped(addr, 24)) return false;
+    const uint8_t tag = rdv<uint8_t>(addr);
+    uint64_t len = 0, ptr = 0;
+    if ((tag & 1) == 0) {
+        len = tag >> 1;
+        if (len == 0 || len > 22) return false;
+        ptr = addr + 1;
+    } else {
+        len = rdv<uint64_t>(addr + 8);
+        ptr = rdv<uint64_t>(addr + 16);
+        if (!ptr || len == 0 || len > 256 || !mem::is_mapped(ptr, len)) return false;
+    }
+    out->assign(reinterpret_cast<const char*>(ptr), static_cast<size_t>(len));
+    return true;
+}
+
+uint64_t find_direct_child(uint64_t parent, const char* name) {
+    if (!parent || !mem::is_mapped(parent, 0xc9)) return 0;
+    const uint64_t sentinel = parent + kPaneChildSentinel;
+    uint64_t node = rdv<uint64_t>(parent + kPaneChildSentinel + 8);
+    for (int guard = 0; guard < 256 && node && node != sentinel; ++guard) {
+        if (!mem::is_mapped(node, 16)) return 0;
+        const uint64_t child = node - 8;
+        if (mem::is_mapped(child, 0xc9) && pane_named(child, name)) return child;
+        node = rdv<uint64_t>(node + 8);
+    }
+    return 0;
+}
+
+void shift_pane_x(uint64_t pane, float dx) {
+    if (!pane || !mem::is_mapped(pane, 0x60)) return;
+    wrv<float>(pane + kPaneTranslate, rdv<float>(pane + kPaneTranslate) + dx);
+    wrv<uint8_t>(pane + kPaneFlag, static_cast<uint8_t>(rdv<uint8_t>(pane + kPaneFlag) | kPaneFlagDirty));
+}
+
+// Sets bits 4..5 of m_BasePosition (parent horizontal origin: 1 = Left, 2 = Right). In Pane::CalculateMtx (0x58e9d0), this adds
+// +-0.5 * parent->m_Size.x after .bflan animations write m_Translate.x, so animated direct children of RootPane stay anchored.
+void anchor_child_h(uint64_t child, uint8_t parent_h) {
+    if (!child || !mem::is_mapped(child, 0x60)) return;
+    const uint8_t base = static_cast<uint8_t>((rdv<uint8_t>(child + kPaneBase) & ~0x30u) | ((parent_h & 3u) << 4));
+    wrv<uint8_t>(child + kPaneBase, base);
+    wrv<uint8_t>(child + kPaneFlag, static_cast<uint8_t>(rdv<uint8_t>(child + kPaneFlag) | kPaneFlagDirty));
+}
+
+void log_hud_once(const std::string& key, const char* detail) {
+    static std::mutex mu;
+    static std::vector<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() >= 128 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+        seen.push_back(key);
+    }
+    NXLOG_I(kTag, "ultrawide: HUD layout '%s' %s", key.c_str(), detail);
+}
+
+// Applies curated ultrawide edge-anchoring rules to a newly loaded gameplay HUD layout. Returns true if the layout matched and was adjusted.
+bool apply_hud_layout(const char* name, uint64_t root, float delta) {
+    if (!name || !root || !(delta > 0.5f) || !mem::is_mapped(root, 0xc9) || !pane_named(root, "RootPane")) return false;
+    // Single-corner layouts: shifting RootPane preserves all child .bflan slide-in/out animations cleanly.
+    if (!std::strcmp(name, "Common_Schedule") || !std::strcmp(name, "Battle_UnitInfoSimple") || !std::strcmp(name, "Battle_TerrainInfo") ||
+        !std::strcmp(name, "Battle_CmdBtl_Footer")) {
+        shift_pane_x(root, -delta);
+        return true;
+    }
+    if (!std::strcmp(name, "Common_Footer") || !std::strcmp(name, "Common_FastForward") || !std::strcmp(name, "Common_IconSave") ||
+        !std::strcmp(name, "Battle_Counter") || !std::strcmp(name, "Hub_MiniMap")) {
+        // Hub_MiniMap starts in corner HUD mode (mode 0); hook_scissor keeps RootPane synced if enlarged/centred later.
+        shift_pane_x(root, +delta);
+        return true;
+    }
+    // Multi-corner static layouts: keep RootPane at x=0 (1920 wide) so full-width backdrops and world markers stay untouched.
+    if (!std::strcmp(name, "Common_Header")) {
+        const uint64_t n_root = find_direct_child(root, "N_Root");
+        if (!n_root) return false;
+        shift_pane_x(n_root, -delta);
+        if (const uint64_t a_stock = find_direct_child(n_root, "A_Stock")) shift_pane_x(a_stock, +2.0f * delta);
+        return true;
+    }
+    if (!std::strcmp(name, "Battle_CmdBtl_UI")) {
+        bool any = false;
+        if (const uint64_t p = find_direct_child(root, "N_Enemy")) { shift_pane_x(p, -delta); any = true; }
+        if (const uint64_t p = find_direct_child(root, "L_Corps")) { shift_pane_x(p, -delta); any = true; }
+        if (const uint64_t p = find_direct_child(root, "A_Help")) { shift_pane_x(p, +delta); any = true; }
+        return any;
+    }
+    if (!std::strcmp(name, "Gmap_UI")) {
+        bool any = false;
+        if (const uint64_t p = find_direct_child(root, "L_Corps")) { shift_pane_x(p, -delta); any = true; }
+        if (const uint64_t p = find_direct_child(root, "L_MiniMap")) { shift_pane_x(p, +delta); any = true; }
+        return any;
+    }
+    if (!std::strcmp(name, "Battle_SkillInfo")) {
+        const uint64_t n_io = find_direct_child(root, "N_IO");
+        if (!n_io) return false;
+        bool any = false;
+        if (const uint64_t p = find_direct_child(n_io, "A_L")) { shift_pane_x(p, -delta); any = true; }
+        if (const uint64_t p = find_direct_child(n_io, "A_R")) { shift_pane_x(p, +delta); any = true; }
+        return any;
+    }
+    // Multi-corner animated direct children: Battle_UnitInfoDetail_In.bflan writes Left/Right m_Translate.x every frame, so set
+    // RootPane->m_Size.x = 2 * delta and anchor direct children via parent_h_origin (none of the 680 game layouts use it on RootPane children).
+    if (!std::strcmp(name, "Battle_UnitInfoDetail")) {
+        wrv<float>(root + kPaneSize, 2.0f * delta);
+        wrv<uint8_t>(root + kPaneFlag, static_cast<uint8_t>(rdv<uint8_t>(root + kPaneFlag) | kPaneFlagDirty));
+        bool any = false;
+        if (const uint64_t p = find_direct_child(root, "BgLeft")) { anchor_child_h(p, 1); any = true; }
+        if (const uint64_t p = find_direct_child(root, "Left")) { anchor_child_h(p, 1); any = true; }
+        if (const uint64_t p = find_direct_child(root, "BgRight")) { anchor_child_h(p, 2); any = true; }
+        if (const uint64_t p = find_direct_child(root, "Right")) { anchor_child_h(p, 2); any = true; }
+        return any;
+    }
+    // Standalone tactical battle minimap (Common_MiniMap): 0x191d28c writes (940 - 0.5*w, 520 - 0.5*h) directly to RootPane->m_Translate,
+    // so set RootPane->m_Size.x = 2 * delta and anchor its N_Map child to parent Right (+delta, survives RootPane translate writes and stays
+    // independent of N_Map's own scale). Embedded Parts copies inside Battle_SystemMenu_Top load under that layout's name and stay centred.
+    if (!std::strcmp(name, "Common_MiniMap")) {
+        const uint64_t n_map = find_direct_child(root, "N_Map");
+        if (!n_map) return false;
+        wrv<float>(root + kPaneSize, 2.0f * delta);
+        wrv<uint8_t>(root + kPaneFlag, static_cast<uint8_t>(rdv<uint8_t>(root + kPaneFlag) | kPaneFlagDirty));
+        anchor_child_h(n_map, 2);
+        return true;
+    }
+    return false;
+}
+
+// Hub_MiniMap's controller (0x1926ec0) sets N_Top's translate to the top-right offset (~+750) in corner HUD mode (mode 0) and (0, 0) in
+// enlarged/centred map mode (mode 1/2). Its RootPane/N_Top/S_Scissor path is unique across all 680 layouts; checking root->parent == 0
+// ignores embedded Parts instances (FastTravel, TlpMapOpen) and avoids holding raw guest pointers across unloads.
+bool sync_hub_minimap(uint64_t scissor_pane, float delta) {
+    if (!scissor_pane || !(delta > 0.5f) || !mem::is_mapped(scissor_pane, 0xc9) || !pane_named(scissor_pane, "S_Scissor")) return false;
+    const uint64_t n_top = rdv<uint64_t>(scissor_pane + kPaneParent);
+    if (!n_top || !mem::is_mapped(n_top, 0xc9) || !pane_named(n_top, "N_Top")) return false;
+    const uint64_t root = rdv<uint64_t>(n_top + kPaneParent);
+    if (!root || !mem::is_mapped(root, 0xc9) || !pane_named(root, "RootPane") || rdv<uint64_t>(root + kPaneParent) != 0) return false;
+    const float want_x = rdv<float>(n_top + kPaneTranslate) > 100.0f ? delta : 0.0f;
+    if (std::fabs(rdv<float>(root + kPaneTranslate) - want_x) > 0.5f) {
+        wrv<float>(root + kPaneTranslate, want_x);
+        wrv<uint8_t>(root + kPaneFlag, static_cast<uint8_t>(rdv<uint8_t>(root + kPaneFlag) | kPaneFlagDirty));
+        return true;
+    }
+    return false;
+}
+
+bool maybe_widen_hud_on_load(::Ctx* c, const Wide& w) {
+    if (!w.hud_enabled && !w.hud_log_all) return false;
+    if (c->x[30] != w.base + kLayoutLoadProjRet) return false;
+    if (c->x[0] < kLayoutDrawInfoOff || c->x[29] < kLayoutLoadNameFpOff) return false;
+    const uint64_t wrapper = c->x[0] - kLayoutDrawInfoOff;
+    if (!mem::is_mapped(wrapper + kLayoutRootPaneOff, 8)) return false;
+    const uint64_t root = rdv<uint64_t>(wrapper + kLayoutRootPaneOff);
+    std::string name;
+    if (!read_libcxx_string(c->x[29] - kLayoutLoadNameFpOff, &name)) return false;
+    if (name.size() > 6 && name.compare(name.size() - 6, 6, ".bflyt") == 0) name.resize(name.size() - 6);
+    if (w.hud_enabled && apply_hud_layout(name.c_str(), root, w.hud_delta)) {
+        first(kCHud);
+        char detail[96];
+        std::snprintf(detail, sizeof detail, "widened by %.1f layout units (%s)", static_cast<double>(w.hud_delta), w.hud_mode);
+        log_hud_once(name, detail);
+        return true;
+    }
+    if (w.hud_log_all) {
+        log_hud_once(name, "kept at 16:9");
+    }
+    return false;
+}
+
 void hook_projection(::Ctx* c, uint64_t, void*) {
     Wide& w = ws();
     const uint64_t m = c->x[0] + 0x10;
@@ -218,6 +416,7 @@ void hook_projection(::Ctx* c, uint64_t, void*) {
     wrv<uint32_t>(m, w.ui_scale);
     if (first(kCUi)) NXLOG_I(kTag, "ultrawide: 1920x1080 UI projection (draw info 0x%llx): x scale 1/960 -> 1/%.1f, the UI in the centred 16:9 area",
                              static_cast<unsigned long long>(c->x[0]), 960.0 * w.k);
+    maybe_widen_hud_on_load(c, w);
 }
 
 // A picture that spans the whole 1920 wide layout (a dim, a menu backdrop) is drawn k times wider, so it covers the output: its
@@ -254,13 +453,6 @@ void log_edge_pane(uint64_t pane, float pw, float ph, float left, float right, c
     std::memcpy(name, reinterpret_cast<const char*>(pane + kPaneName), 24);
     NXLOG_I(kTag, "ultrawide: edge pane '%s' (vtable 0x%llx, %.0fx%.0f, x %.0f..%.0f) %s", name, static_cast<unsigned long long>(vt), pw, ph, left, right,
             what);
-}
-
-// The pane's name (nn::ui2d keeps it inline, at most 24 characters), compared with a C string.
-bool pane_named(uint64_t pane, const char* name) {
-    if (!pane) return false;
-    const char* n = reinterpret_cast<const char*>(pane + kPaneName);
-    return std::strncmp(n, name, 24) == 0;
 }
 
 // Pictures that span the layout but are content, not a backdrop, so they keep their 16:9 shape (found with a test mod that logged every
@@ -336,6 +528,7 @@ void hook_picture_calc(::Ctx* c, uint64_t, void*) { widen_pane(c->x[19], c->x[20
 void hook_scissor(::Ctx* c, uint64_t, void*) {
     Wide& w = ws();
     if (rdv<uint32_t>(c->x[1] + 0x10) != w.ui_scale) return;
+    if (w.hud_enabled) sync_hub_minimap(c->x[0], w.hud_delta);
     const float centre = c->v[3].f[0] + c->v[2].f[0] * 0.5f;
     const float left = c->v[5].f[0], width = c->v[7].f[0];
     c->v[5].f[0] = centre + (left - centre) * w.inv_k;
@@ -558,6 +751,29 @@ std::string wide_mode() {
     return mode;
 }
 
+std::string wide_hud_mode() {
+    static const std::string mode = [] {   // read at start
+        std::string m = config_get_str("fefw", "ultrawide_hud", "16:9");
+        for (char& ch : m) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (m == "off" || m == "0" || m == "false" || m == "no" || m == "16_9" || m == "16x9") m = "16:9";
+        if (m == "21_9" || m == "21x9") m = "21:9";
+        if (m == "full" || m == "auto" || m == "on" || m == "1" || m == "true" || m == "yes") m = "wide";
+        if (m != "16:9" && m != "21:9" && m != "wide") {
+            NXLOG_W(kTag, "[fefw] ultrawide_hud = %s is not known: 16:9", m.c_str());
+            m = "16:9";
+        }
+        return m;
+    }();
+    return mode;
+}
+
+float wide_hud_k(float out_k, const std::string& hud_mode) {
+    if (!(out_k > 1.0f)) return 1.0f;
+    if (hud_mode == "wide") return out_k;
+    if (hud_mode == "21:9") return std::min(out_k, kHud21By9MaxK);
+    return 1.0f;
+}
+
 bool wide_aspect(int w, int h) { return w > 0 && h > 0 && static_cast<double>(w) * 9.0 > static_cast<double>(h) * 16.0 * 1.01; }
 
 void wide_install(uint64_t base, int out_w, int out_h) {
@@ -572,10 +788,16 @@ void wide_install(uint64_t base, int out_w, int out_h) {
     w.cam_aspect_num = static_cast<float>(9.0 * out_w / out_h);
     w.active = true;
     // [fefw] ultrawide_skip (debug): a comma-separated list of hook groups to leave out: camera, ui, backdrop, scissor, markers, fx, fxclip,
-    // movie, statgraph, maproutes
+    // movie, statgraph, maproutes, hud
     std::string skip = "," + config_get_str("fefw", "ultrawide_skip", "") + ",";
     skip.erase(std::remove(skip.begin(), skip.end(), ' '), skip.end());
     auto on = [&](const char* g) { return skip.find(std::string(",") + g + ",") == std::string::npos; };
+    const std::string hm = on("hud") ? wide_hud_mode() : "16:9";
+    w.hud_k = wide_hud_k(w.k, hm);
+    w.hud_delta = 960.0f * (w.hud_k - 1.0f);
+    w.hud_mode = hm == "wide" ? "wide" : hm == "21:9" ? "21:9" : "16:9";
+    w.hud_enabled = w.hud_delta > 0.5f;
+    w.hud_log_all = config_get_bool("fefw", "ultrawide_hud_log", false);
     auto add = [&](uint64_t off, InlineHookFn fn) { w.hooks.push_back(hook_add_inline(base + off, fn)); };
     if (on("camera")) add(kCameraUpdate, &hook_camera);
     if (on("ui")) add(kProjSet, &hook_projection);
@@ -609,9 +831,11 @@ void wide_install(uint64_t base, int out_w, int out_h) {
         add(kMovieTarget, &hook_movie_target);
         w.hooks.push_back(hook_add_mid(base + kMovieDraw, &hook_movie_draw));
     }
-    NXLOG_I(kTag, "ultrawide: output %dx%d (%.3f:1, %.4fx 16:9): wider camera, UI / movies / 2D effects in the centred %dx%d, %zu hooks "
+    const int hud_px = static_cast<int>(std::lround(out_h * 16.0 / 9.0 * static_cast<double>(w.hud_k)));
+    NXLOG_I(kTag, "ultrawide: output %dx%d (%.3f:1, %.4fx 16:9): wider camera, menus / movies / 2D effects in the centred %dx%d, HUD %s (%dx%d), %zu hooks "
                   "(sites after Kompas9's ultrawide patch)",
-            out_w, out_h, static_cast<double>(out_w) / out_h, w.k, static_cast<int>(std::lround(out_h * 16.0 / 9.0)), out_h, w.hooks.size());
+            out_w, out_h, static_cast<double>(out_w) / out_h, w.k, static_cast<int>(std::lround(out_h * 16.0 / 9.0)), out_h,
+            w.hud_mode, hud_px, out_h, w.hooks.size());
 }
 
 void wide_output_fitted(int out_w, int out_h) {
@@ -627,6 +851,10 @@ void wide_remove() {
         if (id) hook_remove(id);
     w.hooks.clear();
     w.active = false;
+    w.hud_enabled = false;
+    w.hud_k = 1.0f;
+    w.hud_delta = 0.0f;
+    w.hud_mode = "16:9";
 }
 
 WideInfo wide_info() {
@@ -636,11 +864,31 @@ WideInfo wide_info() {
     i.out_w = w.out_w;
     i.out_h = w.out_h;
     i.k = w.k;
+    i.hud_k = w.hud_k;
+    i.hud_mode = w.hud_mode;
     for (int n = 0; n < kCCount; ++n) {
         i.counts[n] = w.count[n].load(std::memory_order_relaxed);
         i.names[n] = kCounterNames[n];
     }
     return i;
+}
+
+bool wide_apply_hud_layout_for_test(const char* layout_name, uint64_t root_pane, float hud_delta) {
+    return apply_hud_layout(layout_name, root_pane, hud_delta);
+}
+
+bool wide_load_hook_for_test(::Ctx* c, uint64_t module_base, float hud_delta) {
+    if (!c) return false;
+    Wide w;
+    w.base = module_base;
+    w.hud_delta = hud_delta;
+    w.hud_enabled = hud_delta > 0.5f;
+    w.hud_mode = "test";
+    return maybe_widen_hud_on_load(c, w);
+}
+
+bool wide_sync_minimap_for_test(uint64_t scissor_pane, float hud_delta) {
+    return sync_hub_minimap(scissor_pane, hud_delta);
 }
 
 }  // namespace nxrt::games::fefw
