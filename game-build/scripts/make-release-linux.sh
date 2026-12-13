@@ -78,7 +78,9 @@ echo "--- launcher (AppImage)"
     export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=."
     export NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1   # linuxdeploy: newer libraries trip its strip; no FUSE needed to build
     npm ci --no-audit --no-fund
-    npm run tauri build -- --bundles appimage --config '{"bundle":{"active":true}}'
+    # recomplauncher.json at the AppImage's root too, where RecompLauncher looks first (and beside it in the package, below)
+    npm run tauri build -- --bundles appimage \
+        --config "{\"bundle\":{\"active\":true,\"linux\":{\"appimage\":{\"files\":{\"/recomplauncher.json\":\"$ROOT/recomplauncher.json\"}}}}}"
 )
 cp "$(ls -t "$ROOT"/launcher/src-tauri/target/release/bundle/appimage/*.AppImage | head -1)" "$PKG/fefw-launcher.AppImage"
 chmod +x "$PKG/fefw-launcher.AppImage"
@@ -158,6 +160,8 @@ bad=$(find "$PKG" \( -iname '*.nso' -o -iname '*.nro' -o -iname '*.nca' -o -inam
 check="$STAGE/appimage-check"
 mkdir -p "$check"
 (cd "$check" && "$PKG/fefw-launcher.AppImage" --appimage-extract >/dev/null)
+cmp -s "$check/squashfs-root/recomplauncher.json" "$ROOT/recomplauncher.json" ||
+    { echo "the AppImage has no recomplauncher.json at its root, or another one than the checkout's" >&2; exit 1; }
 leaks=""
 for n in "$HOME" "$ROOT"; do
     [ ${#n} -ge 8 ] || { echo "(the path check skips $n: too short to search for)"; continue; }
