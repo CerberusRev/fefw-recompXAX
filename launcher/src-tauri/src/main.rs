@@ -1294,13 +1294,11 @@ fn prepare_fail(msg: &str) -> i32 {
     1
 }
 
-/// Whether the release package in this folder was set up before (fefw.ini written) and its tools would not build fefw.exe again.
+/// Whether the release package in this folder was set up before (fefw.ini written) and its tools would not build fefw.exe again. Only
+/// reads, so it needs no install lock.
 fn already_built() -> bool {
     let install = exe_dir();
-    package_tools().is_some()
-        && install.join(settings::GAME_INI).is_file()
-        && lock::acquire(&install).is_ok()
-        && update::rebuild_needed(&install, &install).0 == Some(false)
+    package_tools().is_some() && install.join(settings::GAME_INI).is_file() && update::rebuild_needed(&install, &install).0 == Some(false)
 }
 
 /// --prepare --game <dump folder or .nup> [--dlc <folder of add-ons>]: the same setup the Setup page runs (setup::run), without a window.
