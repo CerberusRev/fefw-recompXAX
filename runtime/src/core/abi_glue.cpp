@@ -52,9 +52,13 @@ void host_import(Ctx* c, uint32_t import_id) {
 void guest_trap(const char* what, uint64_t addr) { nxrt::trap(what, addr); }
 
 void guest_unimpl(uint64_t pc, uint32_t insn, const char* what) {
-    NXLOG_E("guest", "UNTRANSLATED INSTRUCTION at 0x%llx: %08x (%s)", static_cast<unsigned long long>(pc), insn, what);
+    const char* safe = what ? what : "(null)";
+    char msg_buf[256];
+    std::snprintf(msg_buf, sizeof msg_buf, "%s", safe);
+    NXLOG_E("guest", "UNTRANSLATED INSTRUCTION at 0x%llx: %08x (%s)", static_cast<unsigned long long>(pc), insn, msg_buf);
     nxrt::log_flush();
-    RaiseException(0xE0000002, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    const ULONG_PTR args[3] = {static_cast<ULONG_PTR>(pc), static_cast<ULONG_PTR>(insn), reinterpret_cast<ULONG_PTR>(msg_buf)};
+    RaiseException(0xE0000002, EXCEPTION_NONCONTINUABLE, 3, args);
     TerminateProcess(GetCurrentProcess(), 3);
 }
 

@@ -15,11 +15,29 @@ entryhook 0x710005d170
 # (`ldr s0, [x19, #0x168]`): s0 = the measured time since the last frame and s1 = the step the game chose (60 / target unless s0 is over it
 # by 0.1), both in frames of 1/59.94 s; the hook may replace s1
 inline 0x710180ef44
-# map cursor (runtime games/fefw/fefw_play.cpp, [fefw] cursor_real_time): game::map::Cursor::Impl::Tick (0x735020) moves the battle / world map
-# cursor by the stick times 5 * 60 / target frame rate (graphics +0x1dc) per frame; at each site s0 = 60 / target was just divided out
+# map cursor (runtime games/fefw/fefw_play.cpp, [fefw] cursor_real_time): game::map::Cursor::Impl::Tick (0x735020) moves the battle map
+# cursor (not the world map's, which is its own) by the stick times 5 * 60 / target frame rate (graphics +0x1dc) per frame; at each site s0 = 60 / target was just divided out
 # (`fdiv s0, s1, s0`) and the hook may replace it with the frame's real step
 inline 0x71007358b8
 inline 0x7100735934
+# map mouse (runtime games/fefw/fefw_mapmouse.cpp): game::map::Cursor::Impl::Tick itself, so the cursor object (x0) is seen on every
+# path (the two sites above run only while the stick moves it)
+entryhook 0x7100735020
+# ... and where the Tick adds the frame's movement (sp + 0xc0, world units) to the position (sp + 0xa0): while the cursor is steered to the
+# cell under the pointer, the movement is the way to that cell's centre ([fefw] map_pointer_exact)
+inline 0x7100735a1c
+# ... and where its stick and mouse paths test the frame's motion (s9 / s8) before the movement: while the cursor is steered, a tiny motion
+# makes the Tick take the movement without any mouse motion of the player's
+inline 0x710073587c
+# world map mouse (runtime games/fefw/fefw_mapmouse.cpp, [fefw] map_pointer): the world map's cursor (its own, not the Tick above), in its
+# mouse path 0x1341620 right after 0x1342730 has put the frame's movement at sp + 0x10 (x19 = the cursor; all zero skips the move)
+inline 0x71013417e0
+# ... and in its move 0x1342090 right after the movement is added to the position (`str q0, [x19, x22]`), before the map's bounds: the
+# position becomes the point under the pointer
+inline 0x710134235c
+# mouse look (runtime games/fefw/fefw_camlook.cpp, [fefw] mouse_look): the base / dungeon camera's update, where it copies yaw (+0x340) and
+# pitch (+0x344) into the vector its transform is built from (`add x8, x19, #0x354`, x19 = the camera)
+inline 0x7100d39ca4
 # ultrawide (runtime games/fefw/fefw_wide.cpp, [fefw] ultrawide). The camera, UI, scissor, marker, 2D-effect and movie sites follow Kompas9's
 # MIT-licensed 3440x1440 IPS for this build (github.com/Kompas9/Switch-Game-Patches, games/Fire-Emblem-Fortunes-Weave); the picture / window
 # and off-screen indicator sites are this port's. The runtime computes every value from the output's aspect.

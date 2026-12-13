@@ -610,7 +610,13 @@ fn make_private_download_dir() -> Result<PathBuf, String> {
 
 /// Downloads a remote mod archive (emitting progress via `on_progress`) + optional thumbnail,
 /// verifies `sha256` if supplied, and inspects it into a Phase 2 install session.
-pub fn download_and_inspect<F>(mods_dir: &Path, item: &BrowseModItem, file: &BrowseFile, mut on_progress: F) -> Result<InstallPreview, String>
+pub fn download_and_inspect<F>(
+    mods_dir: &Path,
+    item: &BrowseModItem,
+    file: &BrowseFile,
+    main_bid: &str,
+    mut on_progress: F,
+) -> Result<InstallPreview, String>
 where
     F: FnMut(DownloadProgress),
 {
@@ -736,7 +742,7 @@ where
         download_temp_dir: Some(dl_dir.clone()),
     };
 
-    match mod_install::inspect_source_with_remote(mods_dir, &archive_path, Some(remote)) {
+    match mod_install::inspect_source_with_remote(mods_dir, &archive_path, Some(remote), main_bid) {
         Ok(preview) => Ok(preview),
         Err(e) => {
             let _ = fs::remove_dir_all(&dl_dir);

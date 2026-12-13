@@ -203,6 +203,21 @@ export async function render(el, ctx) {
     draw();
   }
 
+  function makeInstallState(preview, installedStem = null) {
+    return {
+      preview,
+      items: preview.candidates.map((c) => {
+        const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
+        return {
+          id: c.id,
+          checked: !(c.switch_nso_files?.length > 0),
+          target_name: useInstalledTarget ? installedStem : c.target_name,
+          replace_existing: Boolean(c.existing_folder || useInstalledTarget),
+        };
+      }),
+    };
+  }
+
   async function startRemoteDownload(file) {
     if (!detailState?.detail || detailState.downloadingFileId || busy) return;
     const myDetailSeq = detailState.seq;
@@ -220,18 +235,7 @@ export async function render(el, ctx) {
       const installedMatch = installedStateFor(item);
       const installedStem = installedMatch.folder && !installedMatch.folder.includes('/') ? stripFolderPrefixes(installedMatch.folder) : null;
       detailState = null;
-      installState = {
-        preview,
-        items: preview.candidates.map((c) => {
-          const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
-          return {
-            id: c.id,
-            checked: true,
-            target_name: useInstalledTarget ? installedStem : c.target_name,
-            replace_existing: Boolean(c.existing_folder || useInstalledTarget),
-          };
-        }),
-      };
+      installState = makeInstallState(preview, installedStem);
     } catch (e) {
       if (detailState && detailState.seq === myDetailSeq) {
         detailState.downloadingFileId = null;
@@ -309,15 +313,7 @@ export async function render(el, ctx) {
         api('cancel_mod_install', { sessionId: preview.session_id }).catch(() => {});
         return;
       }
-      installState = {
-        preview,
-        items: preview.candidates.map((c) => ({
-          id: c.id,
-          checked: true,
-          target_name: c.target_name,
-          replace_existing: Boolean(c.existing_folder),
-        })),
-      };
+      installState = makeInstallState(preview);
     } catch (e) {
       toast(errText(e), 'error');
     } finally {
@@ -453,6 +449,9 @@ export async function render(el, ctx) {
     if (m.sites_error) {
       return `<span class="badge danger">${icon('circle-alert')}<span>${esc(t('mods.status.invalidSites'))}</span></span>`;
     }
+    if (m.switch_nso_files?.length) {
+      return `<span class="badge danger">${icon('circle-alert')}<span>${esc(t('mods.status.emulatorOnly'))}</span></span>`;
+    }
     if (m.needs_rebuild) {
       return `<span class="badge warn">${icon('triangle-alert')}<span>${esc(t('mods.status.needsRebuild'))}</span></span>`;
     }
@@ -484,6 +483,9 @@ export async function render(el, ctx) {
 
   function candidateBadges(c) {
     const out = [];
+    if (c.switch_nso_files?.length) {
+      out.push(`<span class="badge danger">${icon('circle-alert')}<span>${esc(t('mods.status.emulatorOnly'))}</span></span>`);
+    }
     if (c.has_romfs) out.push(`<span class="badge">${esc(t('mods.badge.romfs'))}</span>`);
     if (c.has_dll) out.push(`<span class="badge accent">${esc(t('mods.badge.dll'))}</span>`);
     if (c.has_patch) out.push(`<span class="badge">${esc(t('mods.badge.patch'))}</span>`);
@@ -527,14 +529,15 @@ export async function render(el, ctx) {
     const filesLabel = t(m.file_count === 1 ? 'mods.details.fileOne' : 'mods.details.fileMany', { count: m.file_count });
     const sizeLabel = formatBytes(m.size_bytes);
     const metaParts = [m.version ? (m.version.startsWith('v') ? m.version : `v${m.version}`) : null, m.author ? t('mods.details.byAuthor', { author: m.author }) : null].filter(Boolean);
-    const hasDetailsContent = Boolean(m.description || metaParts.length || m.sites_error || m.overridden_by.length || m.overrides.length);
+    const hasNsoError = Boolean(m.switch_nso_files?.length);
+    const hasDetailsContent = Boolean(m.description || metaParts.length || m.sites_error || hasNsoError || m.overridden_by.length || m.overrides.length);
     const isConfirming = confirmDelete === m.folder;
     const isOpen = openDetails.has(m.folder);
     const folderNote = m.enabled ? `${m.folder}/` : `${m.folder}/ · ${t('mods.disabledTag')}`;
     const gripTitle = !m.top_level ? t('mods.reorderNestedHint') : filtering ? t('mods.reorderFilterHint') : t('mods.dragToReorder');
 
     return `
-      <article class="mod-card ${m.enabled ? '' : 'disabled'} ${m.sites_error ? 'has-error' : ''}" data-folder="${esc(m.folder)}" ${canReorder ? 'draggable="true"' : ''}>
+      <article class="mod-card ${m.enabled ? '' : 'disabled'} ${m.sites_error || hasNsoError ? 'has-error' : ''}" data-folder="${esc(m.folder)}" ${canReorder ? 'draggable="true"' : ''}>
         <div class="mod-reorder">
           <button type="button" class="mod-reorder-btn" data-move="up" data-folder="${esc(m.folder)}" aria-label="${esc(t('mods.moveUp', { name: m.name }))}" title="${esc(t('mods.moveUp', { name: m.name }))}" ${canUp ? '' : 'disabled'}>
             ${icon('chevron-up')}
@@ -584,6 +587,7 @@ export async function render(el, ctx) {
             </summary>
             <div class="mod-details-body">
               ${m.sites_error ? `<div class="mod-error">${esc(m.sites_error)}</div>` : ''}
+              ${hasNsoError ? `<div class="mod-error">${esc(t('mods.details.switchNsoError', { files: m.switch_nso_files.map((f) => `exefs/${f}`).join(', ') }))}</div>` : ''}
               ${m.description ? `<p>${esc(m.description)}</p>` : ''}
               ${metaParts.length ? `<p class="mono">${esc(metaParts.join(' · '))}</p>` : ''}
               ${conflictBoxes(m)}
@@ -771,6 +775,15 @@ export async function render(el, ctx) {
           </div>
 
           ${
+            preview.has_any_switch_nso
+              ? `<div class="banner danger">
+                  ${icon('circle-alert')}
+                  <span>${esc(t('mods.install.switchNsoWarning'))}</span>
+                </div>`
+              : ''
+          }
+
+          ${
             preview.has_any_dll
               ? `<div class="banner warn">
                   ${icon('triangle-alert')}
@@ -799,6 +812,11 @@ export async function render(el, ctx) {
                       ${c.author ? `<span>${esc(t('mods.details.byAuthor', { author: c.author }))}</span>` : ''}
                     </div>
                     ${c.description ? `<p class="dim">${esc(c.description)}</p>` : ''}
+                    ${
+                      c.switch_nso_files?.length
+                        ? `<div class="mod-error">${esc(t('mods.details.switchNsoError', { files: c.switch_nso_files.map((f) => `exefs/${f}`).join(', ') }))}</div>`
+                        : ''
+                    }
                     ${
                       existingMatch
                         ? `<div class="install-replace">
@@ -836,6 +854,7 @@ export async function render(el, ctx) {
     const filtering = q.length > 0;
     const total = snap.mods.length;
     const enabledCount = snap.mods.filter((m) => m.enabled).length;
+    const enabledEmulatorMods = snap.mods.filter((m) => m.enabled && m.switch_nso_files?.length);
     const visible = filtering
       ? snap.mods.filter((m) => m.name.toLowerCase().includes(q) || m.folder.toLowerCase().includes(q))
       : snap.mods;
@@ -850,15 +869,20 @@ export async function render(el, ctx) {
       </div>
 
       ${
-        snap.rebuild_needed
-          ? `<div class="banner warn" role="region" aria-label="${esc(t('mods.rebuildBannerLabel'))}">
-              ${icon('triangle-alert')}
-              <div class="banner-body">
-                <span>${esc(t('mods.rebuildBannerBody'))}</span>
-                <button type="button" class="btn primary sm" id="mods-go-rebuild">${icon('hammer')}${esc(t('mods.goToRebuild'))}</button>
-              </div>
+        enabledEmulatorMods.length > 0
+          ? `<div class="banner danger" role="region" aria-label="${esc(t('mods.emulatorOnlyBannerLabel'))}">
+              ${icon('circle-alert')}
+              <span>${esc(t('mods.emulatorOnlyBannerBody', { mods: enabledEmulatorMods.map((m) => m.name).join(', ') }))}</span>
             </div>`
-          : ''
+          : snap.rebuild_needed
+            ? `<div class="banner warn" role="region" aria-label="${esc(t('mods.rebuildBannerLabel'))}">
+                ${icon('triangle-alert')}
+                <div class="banner-body">
+                  <span>${esc(t('mods.rebuildBannerBody'))}</span>
+                  <button type="button" class="btn primary sm" id="mods-go-rebuild">${icon('hammer')}${esc(t('mods.goToRebuild'))}</button>
+                </div>
+              </div>`
+            : ''
       }
 
       ${

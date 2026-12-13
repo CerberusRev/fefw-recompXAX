@@ -164,6 +164,24 @@ Read in main (`work`-side scripts, not shipped); `runtime/games/fefw/fefw_mouse.
 - While it is on its surface play mode captures the mouse (`[mouse] jc2_capture`): relative raw motion, no Windows pointer (the game
   draws its own), no window edge. Released when it is lifted, on focus loss and while the F1 menu is open. Left / right click are npad
   R / ZR while it is on its surface (held 50 ms at least), as the Joy-Con 2 (R)'s own buttons; the click that puts it down is not a press.
+- Pointing with the Windows pointer (fefw `[fefw] map_pointer` / `menu_pointer`): while the map cursor or a menu follows the pointer the
+  game layer calls `jc2_mouse_request(true)` (no capture, the Windows pointer shown; kept 3 s after), `jc2_mouse_hold_motion(true)` (the
+  PC mouse's motion still wakes the mouse but no longer reaches the game) and sends motion of its own with `jc2_mouse_inject`. With
+  `jc2_mouse_defer_clicks(true)` (what is under the pointer is not the game's selection yet) a new left click is held back, both as npad
+  R and as the mouse's own left button, and pressed once the flag clears (at most 600 ms later). When a capture ends for the request the
+  Windows pointer comes back at the game layer's return point (the map cursor or the selected entry).
+- Pad input from the game layer (fefw `games/fefw/fefw_menumouse.cpp`, `fefw_mapmouse.cpp`, `[fefw] mouse_style = pc`):
+  `jc2_mouse_hold_buttons` keeps mouse buttons from the game (right, middle, Back, Forward) where the layer uses them;
+  `jc2_mouse_layer_buttons` adds pad buttons to player 1's input and `jc2_mouse_layer_stick` adds a right stick (-1..1), both until
+  cleared. A pad button pressed while the mouse is on its surface goes unseen (the game's mouse controls read R / ZR as the clicks), so
+  the layer calls `jc2_mouse_other_input()` first, as a key press would; the right stick is the Joy-Con 2's own and needs no lift.
+  - Right click in a menu (`menu_right_back`): B for 6 frames.
+  - Back / Forward in a menu (`menu_side_tabs`): the mouse lifted, then L / R for 6 frames (the character tabs). On the combat
+    forecast, a dungeon fight screen's target and the Adventurer's Journal (its tabs, recognised by each tab's window size) they push the right stick left /
+    right instead, one push (4 frames held, 4 let go) per press; the forecast's wheel pushes it up / down.
+  - The wheel over another list than the selected one (`menu_list_button`): the mouse lifted, then Y once (6 frames), the game's list
+    switch; 30 frames before another.
+  - Middle click on the world map (`map_middle_pin`): the left stick click, the game's Pin ON/OFF.
 - Logs: InitializeNmouse/InitializeJcms with the block address, the device listing, the first three StartJcms and SetNmousePointerPosition
   calls, every on-surface / lifted change (first 200), the first three samples with movement, buttons or wheel, and (fefw) `game mouse
   controls ON/off` with the counts and the game's own thresholds once.

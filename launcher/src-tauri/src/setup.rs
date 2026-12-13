@@ -18,7 +18,7 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -130,6 +130,13 @@ impl Paths {
     fn prepare_file(&self, name: &str) -> PathBuf {
         self.spirv().parent().map(|d| d.join(name)).unwrap_or_else(|| self.spirv().join(name))
     }
+    /// The folder Set up's stamps beside the shaders are relative to: the run folder in the release package, else the checkout.
+    fn stamp_base(&self) -> PathBuf {
+        match &self.package {
+            Some(_) => self.game_dir.clone(),
+            None => self.repo.clone(),
+        }
+    }
     fn shader_stamp(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["shader_cache", "setup.json"]),
@@ -170,7 +177,7 @@ pub(crate) fn read_site_list(path: &Path) -> Option<(String, Vec<(String, u64)>)
 }
 
 /// A mod's build ID against main's: a prefix of it, the rest zeros (as fefw_build.py bid_matches and the runtime's same_build).
-fn same_build(mod_bid: &str, main_bid: &str) -> bool {
+pub(crate) fn same_build(mod_bid: &str, main_bid: &str) -> bool {
     if main_bid.is_empty() {
         return true;
     }
@@ -182,6 +189,12 @@ fn same_build(mod_bid: &str, main_bid: &str) -> bool {
     t.len() >= 16 && t.len() <= 64 && full.starts_with(&t) && full[t.len()..].chars().all(|c| c == '0')
 }
 
+fn read_nso_build_id(path: &Path) -> Option<String> {
+    let mut head = [0u8; 0x60];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    Some(head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect())
+}
+
 /// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
 /// when the file cannot be read.
 pub(crate) fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
@@ -189,6 +202,32 @@ pub(crate) fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
     fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
     let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
     Some((head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect(), word(0x14), word(0x18)))
+}
+
+/// Best-known `main` build ID for a game install: `<exefs>/main`, else `<game_dir>/exefs/main`, else the package's
+/// `dump_hashes.json` or checkout's supported builds list (empty string if none is available).
+pub(crate) fn main_build_id_for_game(game_dir: &Path, setup_paths: Option<&Paths>) -> String {
+    if let Some((bid, _, _)) = setup_paths.and_then(main_header) {
+        return bid;
+    }
+    if let Some(bid) = read_nso_build_id(&game_dir.join("exefs").join("main")) {
+        return bid;
+    }
+    if let Some(p) = setup_paths {
+        if let Some(pkg) = &p.package {
+            let v: serde_json::Value =
+                fs::read_to_string(pkg.join("build").join("dump_hashes.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if let Some(bid) = v["main_build_id"].as_str() {
+                if !bid.is_empty() {
+                    return bid.to_ascii_uppercase();
+                }
+            }
+        }
+        if let Some((bid, _)) = crate::dump::supported_builds(&p.repo).into_iter().next() {
+            return bid;
+        }
+    }
+    String::new()
 }
 
 /// One site a mod adds: the mod's name (`<folder>` or `<folder>/<subfolder>`), `<mod>/exefs/<file>:<line>`, kind, guest address.
@@ -414,14 +453,179 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
 type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
-/// A hash of the files under `mods` that go into the build (exefs/*.ips, *.pchtxt, *.sites: fefw_build.py collect_exefs_patches,
-/// collect_mod_sites): their paths, sizes and modification times. Adding, changing, removing or switching off (renaming) a mod
-/// that has them changes it, so the next check asks fefw_build.py again. It may change for a file the build ignores (another
-/// game version's patch, say); that only costs one more check.
+/// Switch NSO executable filenames that emulators/consoles load from a mod's `exefs/` (fefw_build.py `SWITCH_NSO_RE`).
+pub(crate) fn is_switch_nso_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let low = name.to_ascii_lowercase();
+    matches!(low.as_str(), "main" | "sdk" | "rtld")
+        || low.strip_prefix("subsdk").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a file in a mod's `exefs/` is a Switch NSO executable (named `main`/`sdk`/`rtld`/`subsdk*` or starting with `NSO0`).
+pub(crate) fn is_switch_nso_file(path: &Path) -> bool {
+    if is_switch_nso_name(path) {
+        return true;
+    }
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"NSO0"
+}
+
+const MAX_IPS_ZERO_SCAN_BYTES: u64 = 64 * 1024;
+const MAX_PCHTXT_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads up to `buf.len()` bytes (retrying short reads / EINTR until filled or EOF).
+fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Whether an IPS / IPS32 patch file contains at least one non-empty record (matching fefw_build.py `parse_ips` + `if b:`).
+/// Streams only record headers (stopping at the first non-empty record or `MAX_IPS_ZERO_SCAN_BYTES`) so huge/untrusted files
+/// never OOM the launcher. Malformed, truncated, or oversized files return `true` so they are not silently ignored.
+fn ips_file_has_nonempty_record(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else { return true };
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 5];
+    if r.read_exact(&mut magic).is_err() {
+        return true;
+    }
+    let (osz, end): (usize, &[u8]) = if &magic == b"IPS32" {
+        (4, b"EEOF")
+    } else if &magic == b"PATCH" {
+        (3, b"EOF")
+    } else {
+        return true;
+    };
+    let mut scanned = 5u64;
+    let mut hdr = [0u8; 4];
+    while scanned < MAX_IPS_ZERO_SCAN_BYTES {
+        if r.read_exact(&mut hdr[..osz]).is_err() {
+            return true;
+        }
+        scanned += osz as u64;
+        if &hdr[..osz] == end {
+            let mut tail = [0u8; 4];
+            let Ok(n) = read_up_to(&mut r, &mut tail) else { return true };
+            if n <= 3 {
+                return false;
+            }
+            // Offset happened to equal the EOF marker bytes and at least 4 more bytes follow: interpret as a record.
+            let size = u16::from_be_bytes([tail[0], tail[1]]);
+            if size > 0 {
+                return true;
+            }
+            let count = u16::from_be_bytes([tail[2], tail[3]]);
+            if count > 0 {
+                return true;
+            }
+            let mut fill = [0u8; 1];
+            if r.read_exact(&mut fill).is_err() {
+                return true;
+            }
+            scanned += 5;
+            continue;
+        }
+        let mut sz = [0u8; 2];
+        if r.read_exact(&mut sz).is_err() {
+            return true;
+        }
+        scanned += 2;
+        if u16::from_be_bytes(sz) > 0 {
+            return true;
+        }
+        let mut rle = [0u8; 3];
+        if r.read_exact(&mut rle).is_err() {
+            return true;
+        }
+        scanned += 3;
+        if u16::from_be_bytes([rle[0], rle[1]]) > 0 {
+            return true;
+        }
+    }
+    true
+}
+
+/// Whether an `.ips` or `.pchtxt` file applies non-empty patch records to `main`'s build ID (`""` when unknown: match any build ID).
+pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "ips" {
+        if !main_bid.is_empty() && !path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| same_build(stem, main_bid)) {
+            return false;
+        }
+        return ips_file_has_nonempty_record(path);
+    }
+    if ext == "pchtxt" {
+        let Ok(file) = fs::File::open(path) else { return true };
+        let mut raw_bytes = Vec::new();
+        if file.take(MAX_PCHTXT_INSPECT_BYTES + 1).read_to_end(&mut raw_bytes).is_err() {
+            return true;
+        }
+        if raw_bytes.len() as u64 > MAX_PCHTXT_INSPECT_BYTES {
+            return true;
+        }
+        let text = String::from_utf8_lossy(&raw_bytes);
+        let mut bid: Option<&str> = None;
+        let mut enabled = false;
+        let mut has_patch = false;
+        for raw in text.lines() {
+            let line = raw.split("//").next().unwrap_or("").trim().trim_start_matches('\u{feff}');
+            if line.is_empty() {
+                continue;
+            }
+            let low = line.to_ascii_lowercase();
+            if low.starts_with("@nsobid-") {
+                bid = Some(line[8..].trim());
+            } else if low == "@stop" {
+                break;
+            } else if low == "@enabled" {
+                enabled = true;
+            } else if low == "@disabled" {
+                enabled = false;
+            } else if !low.starts_with('@') && enabled {
+                let mut parts = line.splitn(2, char::is_whitespace);
+                if let (Some(addr), Some(rest)) = (parts.next(), parts.next()) {
+                    let val = rest.trim();
+                    if addr.len() == 8 && addr.bytes().all(|b| b.is_ascii_hexdigit()) && !val.is_empty() {
+                        if let Some(inner) = val.strip_prefix('"') {
+                            // Unclosed string is malformed (fefw_build.py fails); non-empty string has bytes.
+                            if !inner.ends_with('"') || inner.len() > 1 {
+                                has_patch = true;
+                            }
+                        } else if val.chars().any(|c| !c.is_whitespace()) {
+                            has_patch = true;
+                        }
+                    }
+                }
+            }
+        }
+        return match bid {
+            Some(b) => has_patch && (main_bid.is_empty() || same_build(b, main_bid)),
+            None => true,
+        };
+    }
+    false
+}
+
+/// A hash of the files under `mods` that go into the build (exefs/*.ips, *.pchtxt, *.sites, and Switch NSO executables that
+/// fefw_build.py collect_exefs_patches inspects — by filename or `NSO0` magic — plus companion DLLs beside them): their paths,
+/// sizes and modification times. Adding, changing, removing or switching off (renaming) a mod that has them changes it, so the
+/// next check asks fefw_build.py again. It may change for a file the build ignores (another game version's patch, say); that only
+/// costs one more check.
 fn mods_fingerprint(mods: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     fn walk(dir: &Path, depth: u32, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
+        let in_exefs = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("exefs"));
+        let mut has_nso = false;
+        let mut dlls = Vec::new();
         for e in rd.flatten() {
             let path = e.path();
             let Ok(ft) = e.file_type() else { continue };
@@ -431,12 +635,25 @@ fn mods_fingerprint(mods: &Path) -> u64 {
                 }
                 continue;
             }
-            let in_exefs = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("exefs"));
+            if !in_exefs {
+                continue;
+            }
             let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-            if in_exefs && matches!(ext.as_str(), "ips" | "pchtxt" | "sites") {
+            if matches!(ext.as_str(), "ips" | "pchtxt" | "sites") {
+                let m = e.metadata().ok();
+                out.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
+            } else if ext == "dll" {
+                let m = e.metadata().ok();
+                dlls.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
+            } else if is_switch_nso_file(&path) {
+                has_nso = true;
                 let m = e.metadata().ok();
                 out.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
             }
+        }
+        // A dual-format mod (Switch NSO + PC recomp DLL) is accepted only while its DLL is present, so track DLLs alongside NSOs.
+        if has_nso {
+            out.extend(dlls);
         }
     }
     let mut files = Vec::new();
@@ -547,7 +764,8 @@ fn exefs_ok(p: &Paths) -> bool {
     let stamp = fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
     MODULES.iter().all(|m| dir.join(m).is_file())
         && nso_flags(&dir.join("main")).is_some_and(|f| f & 0x87 == 0)
-        && stamp.lines().next().map(|l| l.trim()) == Some(crate::dump::fwd(&p.exefs).as_str())
+        // prepare_exefs.py records the dump's exefs as it was given (Set up runs it in the checkout)
+        && stamp.lines().next().is_some_and(|l| crate::dump::same_place(l, &p.exefs, &p.repo))
 }
 
 /// The processor target (cpu.rs: "fma" or "compat") the libraries in `libs` were compiled for, kept beside them by the lift step. A
@@ -573,23 +791,35 @@ fn textures_ok(p: &Paths) -> bool {
     p.repo.join("tools").join("textures").join("third_party").join("astc-encoder").join("Source").join("astcenc.h").is_file()
 }
 
-const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs; 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+pub(crate) const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs; 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+
+fn shaders_ok_at(spirv: &Path, stamp_path: &Path, romfs: Option<(&Path, &Path)>) -> bool {
+    if !spirv.join("results.tsv").is_file() {
+        return false;
+    }
+    let stamp = fs::read_to_string(stamp_path).unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&stamp).unwrap_or_default();
+    v["complete"].as_bool() == Some(true)
+        && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
+        && romfs.is_none_or(|(want, base)| v["romfs"].as_str().is_some_and(|r| crate::dump::same_place(r, want, base)))
+        && v["no_float64"].as_bool().unwrap_or(false) == no_float64()
+}
 
 fn shaders_ok(p: &Paths) -> bool {
-    let stamp = fs::read_to_string(p.shader_stamp()).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&stamp).unwrap_or_default();
-    p.spirv().join("results.tsv").is_file()
-        && v["complete"].as_bool() == Some(true)
-        && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
-        && v["romfs"].as_str() == Some(crate::dump::fwd(&p.romfs).as_str())
-        && v["no_float64"].as_bool().unwrap_or(false) == no_float64()
+    shaders_ok_at(&p.spirv(), &p.shader_stamp(), Some((&p.romfs, &p.stamp_base())))
+}
+
+/// Whether the release package in `game_dir` has its translated shaders (`shader_cache/spirv/results.tsv` and a current
+/// `shader_cache/setup.json`, matching `shaders_ok` without a `--game` romfs path to compare against).
+pub fn package_shaders_ok(game_dir: &Path) -> bool {
+    shaders_ok_at(&game_dir.join("shader_cache").join("spirv"), &game_dir.join("shader_cache").join("setup.json"), None)
 }
 
 /// The shaders are translated without 64-bit floats (the harness's --no-float64, as Ryujinx does on such GPUs) when this PC has an
 /// Intel GPU: the Arc A770 has no shaderFloat64 and lost the device on the first shader that used them (GitHub issue #45). Only the
 /// rounding of the game's few 64-bit integer conversions changes, so a PC that also has another GPU is translated this way too.
 /// FEFW_NO_FLOAT64=1 forces it on any GPU, =0 off. A stamp made the other way is not current, so Set up translates the shaders again.
-fn no_float64() -> bool {
+pub(crate) fn no_float64() -> bool {
     match std::env::var("FEFW_NO_FLOAT64").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
@@ -997,15 +1227,32 @@ fn file_stamp(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// What the shader corpus was extracted from; a corpus whose marker differs is extracted again.
+/// What the shader corpus was extracted from; a corpus whose marker differs is extracted again (corpus_current).
 fn corpus_marker(p: &Paths) -> serde_json::Value {
     serde_json::json!({
         "translator_version": SHADER_TRANSLATOR_VERSION,
-        "romfs": crate::dump::fwd(&p.romfs),
-        "exefs": crate::dump::fwd(&p.plain_exefs()),
+        "romfs": crate::dump::stamp_path(&p.romfs, &p.stamp_base()),
+        "exefs": crate::dump::stamp_path(&p.plain_exefs(), &p.stamp_base()),
         "main": file_stamp(&p.plain_exefs().join("main")),
         "extractor": file_stamp(&p.extractor()),
     })
+}
+
+/// Whether a corpus marker matches what corpus_marker says now. Its romfs and exefs only have to name the same places: relative (as
+/// stamp_path writes them) or absolute (as older launchers did), so a moved folder keeps its corpus.
+fn corpus_current(have: &serde_json::Value, p: &Paths) -> bool {
+    let want = corpus_marker(p);
+    let (Some(have), Some(want)) = (have.as_object(), want.as_object()) else { return false };
+    let place = |key: &str| match key {
+        "romfs" => Some(p.romfs.clone()),
+        "exefs" => Some(p.plain_exefs()),
+        _ => None,
+    };
+    have.len() == want.len()
+        && want.iter().all(|(k, v)| match place(k) {
+            Some(w) => have.get(k).and_then(|h| h.as_str()).is_some_and(|h| crate::dump::same_place(h, &w, &p.stamp_base())),
+            None => have.get(k) == Some(v),
+        })
 }
 
 /// Blocks the harness set aside because they crashed the translator (status "crash" in results.tsv).
@@ -1027,7 +1274,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
     let marker = p.corpus().join("setup-corpus.json");
     let want = corpus_marker(p);
     let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(&marker).unwrap_or_default()).unwrap_or_default();
-    if have == want && p.corpus().join("unique.tsv").is_file() {
+    if corpus_current(&have, p) && p.corpus().join("unique.tsv").is_file() {
         r.log(vec![format!("Reusing the shaders found earlier in {}", crate::dump::fwd(&p.corpus()))]);
     } else {
         let _ = fs::remove_file(&marker);
@@ -1092,7 +1339,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
             crate::dump::fwd(&p.spirv().join("results.tsv"))
         )]);
     }
-    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed, "no_float64": lower64 });
+    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::stamp_path(&p.romfs, &p.stamp_base()), "crashed": crashed, "no_float64": lower64 });
     fs::write(p.shader_stamp(), stamp.to_string()).map_err(|e| e.to_string())?;
     // the corpus is only the extractor's output for the translator: several GB the game never reads
     let _ = fs::remove_dir_all(p.corpus());
@@ -1418,6 +1665,175 @@ pub fn run(
 mod tests {
     use super::*;
 
+    /// A release-package layout in `root/<name>`: the run folder holds the dump (`dump/`) as well, as in a portable install.
+    fn portable_package(name: &str) -> (PathBuf, Paths) {
+        let root = std::env::temp_dir().join(format!("fefw-stamps-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let game = root.join("FEFW");
+        let p = Paths {
+            repo: game.clone(),
+            exefs: game.join("dump").join("exefs"),
+            romfs: game.join("dump").join("romfs"),
+            dlc: None,
+            game_dir: game.clone(),
+            package: Some(game.join("tools")),
+            lang: String::new(),
+            skip_update_check: false,
+        };
+        fs::create_dir_all(p.spirv()).unwrap();
+        fs::write(p.spirv().join("results.tsv"), "h\n").unwrap();
+        (root, p)
+    }
+
+    fn shader_stamp_with(p: &Paths, romfs: &str) {
+        let stamp = serde_json::json!({
+            "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": romfs, "crashed": 0, "no_float64": no_float64(),
+        });
+        fs::write(p.shader_stamp(), stamp.to_string()).unwrap();
+    }
+
+    /// `p` with its run folder (and the dump in it) moved to `root/<to>`.
+    fn moved(root: &Path, p: &Paths, to: &str) -> Paths {
+        let game = root.join(to);
+        fs::rename(&p.game_dir, &game).unwrap();
+        Paths {
+            repo: game.clone(),
+            exefs: game.join("dump").join("exefs"),
+            romfs: game.join("dump").join("romfs"),
+            game_dir: game.clone(),
+            package: Some(game.join("tools")),
+            ..p.clone()
+        }
+    }
+
+    #[test]
+    fn package_shaders_ok_requires_stamp_and_results() {
+        let (root, p) = portable_package("pkg-shaders");
+        let write_stamp = |complete: bool, version: u32, lower64: bool| {
+            let stamp = serde_json::json!({
+                "complete": complete, "translator_version": version, "romfs": "./dump/romfs", "crashed": 0, "no_float64": lower64,
+            });
+            fs::write(p.shader_stamp(), stamp.to_string()).unwrap();
+        };
+
+        assert!(!package_shaders_ok(&p.game_dir), "missing setup.json");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, no_float64());
+        assert!(package_shaders_ok(&p.game_dir));
+
+        write_stamp(false, SHADER_TRANSLATOR_VERSION, no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "incomplete setup.json");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION - 1, no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "stale translator_version");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, !no_float64());
+        assert!(!package_shaders_ok(&p.game_dir), "mismatched no_float64");
+
+        write_stamp(true, SHADER_TRANSLATOR_VERSION, no_float64());
+        fs::remove_file(p.spirv().join("results.tsv")).unwrap();
+        assert!(!package_shaders_ok(&p.game_dir), "missing spirv/results.tsv");
+
+        fs::remove_dir_all(p.game_dir.join("shader_cache")).unwrap();
+        assert!(!package_shaders_ok(&p.game_dir), "cleared shader_cache");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_shader_stamp_survives_a_moved_folder() {
+        let (root, p) = portable_package("shaders");
+        assert_eq!(crate::dump::stamp_path(&p.romfs, &p.stamp_base()), "./dump/romfs");
+        shader_stamp_with(&p, "./dump/romfs");
+        assert!(shaders_ok(&p));
+        let p = moved(&root, &p, "Moved");
+        assert!(shaders_ok(&p), "a relative stamp follows the folder");
+
+        // an absolute stamp of an older launcher counts while it names the romfs
+        shader_stamp_with(&p, &crate::dump::fwd(&p.romfs));
+        assert!(shaders_ok(&p));
+        let p = moved(&root, &p, "Moved again");
+        assert!(!shaders_ok(&p), "the old place is not this romfs");
+        shader_stamp_with(&p, "./other/romfs");
+        assert!(!shaders_ok(&p));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dump_given_relative_keeps_its_shader_stamp() {
+        // `--prepare --game ./dump` from the install folder: the romfs path stays relative to the launcher's working directory
+        let (root, mut p) = portable_package("relative-dump");
+        p.romfs = PathBuf::from("./dump/romfs");
+        let written = crate::dump::stamp_path(&p.romfs, &p.stamp_base());
+        assert_eq!(written, crate::dump::fwd(&std::env::current_dir().unwrap().join("./dump/romfs")));
+        shader_stamp_with(&p, &written);
+        assert!(shaders_ok(&p), "the launcher accepts the stamp it wrote");
+        assert!(corpus_current(&corpus_marker(&p), &p));
+        // the same dump named absolute, as the Settings page gives it
+        let abs = Paths { romfs: std::env::current_dir().unwrap().join("dump").join("romfs"), ..p.clone() };
+        assert!(shaders_ok(&abs));
+        assert!(corpus_current(&corpus_marker(&p), &abs));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_corpus_marker_survives_a_moved_folder() {
+        let (root, p) = portable_package("corpus");
+        let marker = corpus_marker(&p);
+        assert_eq!(marker["romfs"], "./dump/romfs");
+        assert_eq!(marker["exefs"], "./exefs");
+        assert!(corpus_current(&marker, &p));
+        let p = moved(&root, &p, "Moved");
+        assert!(corpus_current(&marker, &p));
+
+        // older launchers wrote absolute paths
+        let mut old = marker.clone();
+        old["romfs"] = crate::dump::fwd(&p.romfs).into();
+        old["exefs"] = crate::dump::fwd(&p.plain_exefs()).into();
+        assert!(corpus_current(&old, &p));
+        let mut other = marker.clone();
+        other["romfs"] = "./elsewhere/romfs".into();
+        assert!(!corpus_current(&other, &p));
+        let mut newer = marker.clone();
+        newer["translator_version"] = (SHADER_TRANSLATOR_VERSION + 1).into();
+        assert!(!corpus_current(&newer, &p));
+        let mut extra = marker.clone();
+        extra["more"] = serde_json::json!(1);
+        assert!(!corpus_current(&extra, &p));
+        assert!(!corpus_current(&serde_json::Value::Null, &p));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_exefs_copy_is_current_for_its_dump_in_either_spelling() {
+        let root = std::env::temp_dir().join(format!("fefw-exefs-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths {
+            repo: root.clone(),
+            exefs: root.join("dump").join("exefs"),
+            romfs: root.join("dump").join("romfs"),
+            dlc: None,
+            game_dir: root.join("play"),
+            package: None,
+            lang: String::new(),
+            skip_update_check: false,
+        };
+        let dir = p.plain_exefs();
+        fs::create_dir_all(&dir).unwrap();
+        for m in MODULES {
+            fs::write(dir.join(m), b"NSO0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        }
+        for (stamp, ok) in [
+            (crate::dump::fwd(&p.exefs), true),
+            (p.exefs.to_string_lossy().replace('/', "\\"), true),
+            ("dump/exefs".to_string(), true), // relative: against the checkout, where Set up runs prepare_exefs.py
+            (crate::dump::fwd(&root.join("other").join("exefs")), false),
+        ] {
+            fs::write(dir.join("source.txt"), format!("{stamp}\nDB00\n")).unwrap();
+            assert_eq!(exefs_ok(&p), ok, "{stamp}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn progress_lines() {
         assert_eq!(ninja_progress("[12/345] Building CXX object x.obj"), Some((12, 345)));
@@ -1462,10 +1878,84 @@ mod tests {
         fs::write(exefs.join("60fps.pchtxt"), "@nsobid-0000").unwrap();
         assert_ne!(mods_fingerprint(&dir), one, "a patch changed");
         let changed = mods_fingerprint(&dir);
+        fs::write(exefs.join("sdk"), "NSO0").unwrap();
+        let with_nso = mods_fingerprint(&dir);
+        assert_ne!(with_nso, changed, "a Switch NSO executable added");
+        fs::write(exefs.join("mod.dll"), "MZ").unwrap();
+        assert_ne!(mods_fingerprint(&dir), with_nso, "a DLL alongside a Switch NSO changes the fingerprint");
+        let with_dll = mods_fingerprint(&dir);
         fs::rename(dir.join("fps"), dir.join("-fps")).unwrap();
-        assert_ne!(mods_fingerprint(&dir), changed, "a mod switched off");
+        assert_ne!(mods_fingerprint(&dir), with_dll, "a mod switched off");
+        // Pure DLL mod (no NSO) does not change the build fingerprint.
+        let dll_only = dir.join("pure").join("exefs");
+        fs::create_dir_all(&dll_only).unwrap();
+        let before_dll = mods_fingerprint(&dir);
+        fs::write(dll_only.join("pure.dll"), "MZ").unwrap();
+        assert_eq!(mods_fingerprint(&dir), before_dll, "a pure DLL mod does not trigger a rebuild check");
+        // Content-detected NSO (arbitrary filename with NSO0 magic) and companion DLL changes invalidate the fingerprint.
+        let custom = dir.join("custom_nso").join("exefs");
+        fs::create_dir_all(&custom).unwrap();
+        let before_custom = mods_fingerprint(&dir);
+        fs::write(custom.join("custom_module.bin"), b"NSO0payload").unwrap();
+        let with_custom = mods_fingerprint(&dir);
+        assert_ne!(with_custom, before_custom, "content-detected NSO added");
+        fs::write(custom.join("helper.dll"), b"MZ").unwrap();
+        assert_ne!(mods_fingerprint(&dir), with_custom, "companion DLL beside content-detected NSO");
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mods_fingerprint(&dir), mods_fingerprint(&dir.join("missing")), "no mods folder");
+    }
+
+    #[test]
+    fn patch_matches_build_requires_nonempty_matching_records() {
+        let dir = std::env::temp_dir().join(format!("fefw_patch_match_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let main_bid = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";
+
+        let empty_ips = dir.join(format!("{main_bid}.ips"));
+        fs::write(&empty_ips, b"IPS32EEOF").unwrap();
+        assert!(!patch_matches_build(&empty_ips, main_bid), "empty matching IPS32 does not apply");
+
+        let zero_rle_ips = dir.join(format!("{main_bid}0000.ips"));
+        let mut zbytes = b"IPS32".to_vec();
+        zbytes.extend_from_slice(&0x110u32.to_be_bytes());
+        zbytes.extend_from_slice(&0u16.to_be_bytes()); // RLE
+        zbytes.extend_from_slice(&0u16.to_be_bytes()); // count = 0
+        zbytes.push(0xAA);
+        zbytes.extend_from_slice(b"EEOF");
+        fs::write(&zero_rle_ips, &zbytes).unwrap();
+        assert!(!patch_matches_build(&zero_rle_ips, main_bid), "zero-count RLE IPS32 does not apply");
+
+        let nonempty_rle_ips = dir.join(format!("{main_bid}00000000.ips"));
+        let mut rbytes = b"IPS32".to_vec();
+        rbytes.extend_from_slice(&0x110u32.to_be_bytes());
+        rbytes.extend_from_slice(&0u16.to_be_bytes()); // RLE
+        rbytes.extend_from_slice(&4u16.to_be_bytes()); // count = 4
+        rbytes.push(0x00);
+        rbytes.extend_from_slice(b"EEOF");
+        fs::write(&nonempty_rle_ips, &rbytes).unwrap();
+        assert!(patch_matches_build(&nonempty_rle_ips, main_bid), "non-empty RLE IPS32 applies");
+
+        let nonempty_ips = dir.join(format!("{main_bid}000000000000000000000000.ips"));
+        let mut bytes = b"IPS32".to_vec();
+        bytes.extend_from_slice(&0x110u32.to_be_bytes());
+        bytes.extend_from_slice(&4u16.to_be_bytes());
+        bytes.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        bytes.extend_from_slice(b"EEOF");
+        fs::write(&nonempty_ips, &bytes).unwrap();
+        assert!(patch_matches_build(&nonempty_ips, main_bid));
+        assert!(!patch_matches_build(&nonempty_ips, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let disabled_pch = dir.join("disabled.pchtxt");
+        fs::write(&disabled_pch, format!("@nsobid-{main_bid}\n@disabled\n00000100 1F2003D5\n")).unwrap();
+        assert!(!patch_matches_build(&disabled_pch, main_bid));
+
+        let enabled_pch = dir.join("enabled.pchtxt");
+        fs::write(&enabled_pch, format!("@nsobid-{main_bid}\n@enabled\n00000100 1F2003D5\n")).unwrap();
+        assert!(patch_matches_build(&enabled_pch, main_bid));
+        assert!(!patch_matches_build(&enabled_pch, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

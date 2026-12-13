@@ -67,10 +67,12 @@ struct Found {
     const char* source;
 };
 
-// env > ini > nothing. Does not touch g_seen.
+// env > ini > nothing. Does not touch g_seen. A variable that is defined but empty counts as not set: a parent process or
+// script can hand down `NAME=` when clearing a variable, and reading "" as a value would override the ini (or turn numeric keys
+// into 0). Inside this process _putenv_s(name, "") already removes the variable. src/diag/log.cpp reads [log] vars the same way.
 Found lookup(const std::string& section, const std::string& key) {
     std::string env = config_env_name(section.c_str(), key.c_str());
-    if (const char* e = std::getenv(env.c_str())) return {true, e, "env"};
+    if (const char* e = std::getenv(env.c_str()); e && *e) return {true, e, "env"};
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_ini.find(canon_id(section, key));
     if (it != g_ini.end()) return {true, it->second, "ini"};

@@ -358,7 +358,13 @@ struct Overlay::Impl {
     std::string update_text;
     double update_shown_s = 0, update_read_s = -1e9;
     bool update_note_visible(double now_s, double dt_s);
-    void draw_update_note(const FrameInfo& f, float below);
+    float draw_update_note(const FrameInfo& f, float below);   // returns the y just under the note
+    // the note about a Switch 2 controller another program holds (platform::blocked_switch2_pads()): up for kPadNoteSeconds of
+    // drawn frames, under the same conditions as the update note, and again whenever the platform layer reports another such pad
+    uint32_t pad_note_seq = 0;
+    double pad_shown_s = 1e9;             // how long the current note has been up (far past: none to show)
+    bool pad_note_visible(double dt_s);
+    void draw_pad_note(const FrameInfo& f, float below);
     void draw_note(const FrameInfo& f);
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
@@ -1327,7 +1333,7 @@ bool Overlay::Impl::update_note_visible(double now_s, double dt_s) {
 }
 
 // At the top centre. below: where the mods note ends when that is up, else 0
-void Overlay::Impl::draw_update_note(const FrameInfo& f, float below) {
+float Overlay::Impl::draw_update_note(const FrameInfo& f, float below) {
     ImFont* font = ImGui::GetFont();
     const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 50.f), 13.f, 32.f);
     const float pad = size * 0.5f;
@@ -1339,6 +1345,36 @@ void Overlay::Impl::draw_update_note(const FrameInfo& f, float below) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + sz.x + 2.f * pad, y + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 170), size * 0.3f);
     dl->AddText(font, size, ImVec2(x0 + pad, y + pad), IM_COL32(140, 220, 140, 255), update_text.c_str(), nullptr, wrap);
+    return y + sz.y + 3.f * pad;
+}
+
+// Counted in drawn frames, as the update note, so a loading stall does not use it up.
+constexpr double kPadNoteSeconds = 10.0;
+bool Overlay::Impl::pad_note_visible(double dt_s) {
+    const uint32_t seq = platform::blocked_switch2_pads();
+    if (seq != pad_note_seq) {   // another pad SDL could not start: the note again, for its whole time
+        pad_note_seq = seq;
+        pad_shown_s = 0;
+    }
+    if (pad_shown_s >= kPadNoteSeconds) return false;
+    pad_shown_s += std::clamp(dt_s, 0.0, 0.1);
+    return true;
+}
+
+// At the top centre, under the mods and update notes when they are up. below: where those end, else 0
+void Overlay::Impl::draw_pad_note(const FrameInfo& f, float below) {
+    const char* text = tr("Controller in use by another program");
+    ImFont* font = ImGui::GetFont();
+    const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 50.f), 13.f, 32.f);
+    const float pad = size * 0.5f;
+    const float y = std::max(size, below);
+    const float W = static_cast<float>(f.extent.width);
+    const float wrap = std::max(1.f, W - 4.f * pad);
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, wrap, text);
+    const float x0 = (W - sz.x) * 0.5f - pad;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + sz.x + 2.f * pad, y + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 170), size * 0.3f);
+    dl->AddText(font, size, ImVec2(x0 + pad, y + pad), IM_COL32(255, 200, 80, 255), text, nullptr, wrap);
 }
 
 void Overlay::Impl::draw_note(const FrameInfo& f) {
@@ -1367,9 +1403,11 @@ void Overlay::draw(const FrameInfo& f) {
     const bool mods_on = s.mods_note_visible(now_s) && !s.ctx.renderer->capture_pending();
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
-    const bool update_on = !s.visible && !kb_on && !s.ctx.renderer->capture_pending() &&
-                           s.update_note_visible(now_s, std::chrono::duration<double>(now - s.last_frame).count());
-    if (!s.visible && !counter_on && !note_on && !mods_on && !update_on && !ptr_on && !kb_on) {
+    const double dt_s = std::chrono::duration<double>(now - s.last_frame).count();
+    const bool notes_ok = !s.visible && !kb_on && !s.ctx.renderer->capture_pending();
+    const bool update_on = notes_ok && s.update_note_visible(now_s, dt_s);
+    const bool pad_on = notes_ok && s.pad_note_visible(dt_s);
+    if (!s.visible && !counter_on && !note_on && !mods_on && !update_on && !pad_on && !ptr_on && !kb_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -1392,7 +1430,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !show_counter && !note_on && !mods_on && !update_on && !ptr_on && !kb_on) {
+    if (!s.visible && !show_counter && !note_on && !mods_on && !update_on && !pad_on && !ptr_on && !kb_on) {
         s.last_frame = now;
         return;
     }
@@ -1422,7 +1460,8 @@ void Overlay::draw(const FrameInfo& f) {
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
     const float under_mods = mods_on ? s.draw_mods_note(f) : 0.f;
-    if (update_on) s.draw_update_note(f, under_mods);
+    const float under_update = update_on ? s.draw_update_note(f, under_mods) : under_mods;
+    if (pad_on) s.draw_pad_note(f, under_update);
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);

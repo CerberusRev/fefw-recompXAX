@@ -97,22 +97,36 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
 }
 
 /// The ini values setup owns: where the game code, the romfs, the dumped add-on content, the mods, the shader cache and the texture
-/// cache are. With no dlc/ in the dump, [aoc] dir is empty: no add-on content.
-fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
+/// cache are (None: the value is empty). With no dlc/ in the dump, [aoc] dir is empty: no add-on content.
+fn owned(p: &Paths) -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
     vec![
-        ("fs", "exefs", crate::dump::game_path(&p.plain_exefs())),
-        ("fs", "main", String::new()),
-        ("fs", "romfs", crate::dump::game_path(&p.romfs)),
-        ("fs", "mods", crate::dump::game_path(&p.mods())),
-        ("aoc", "dir", p.dlc.as_deref().map(crate::dump::game_path).unwrap_or_default()),
-        ("nvn", "shader_cache", crate::dump::game_path(&p.spirv())),
-        ("nvn", "bc7_cache", crate::dump::game_path(&p.bc7())),
+        ("fs", "exefs", Some(p.plain_exefs())),
+        ("fs", "main", None),
+        ("fs", "romfs", Some(p.romfs.clone())),
+        ("fs", "mods", Some(p.mods())),
+        ("aoc", "dir", p.dlc.clone()),
+        ("nvn", "shader_cache", Some(p.spirv())),
+        ("nvn", "bc7_cache", Some(p.bc7())),
     ]
+}
+
+/// An owned value as Set up writes it: a place inside the run folder `dir` relative to it (`./exefs`), so the folder can be moved
+/// as a whole (fefw.exe starts there and reads relative paths against it); anywhere else absolute.
+fn owned_value(dir: &Path, want: &Option<PathBuf>) -> String {
+    want.as_deref().map(|w| crate::dump::portable_path(w, dir)).unwrap_or_default()
+}
+
+/// Whether fefw.ini's value names the owned place: relative (read against the run folder) or absolute, as older launchers wrote.
+fn owned_ok(dir: &Path, have: &str, want: &Option<PathBuf>) -> bool {
+    match want {
+        None => have.trim().is_empty(),
+        Some(w) => crate::dump::same_place(have, w, dir),
+    }
 }
 
 pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
     let Some(ini) = load(&dir.join(GAME_INI)) else { return false };
-    owned(p).iter().all(|(s, k, v)| ini.get(s, k).unwrap_or_default().replace('\\', "/") == *v)
+    owned(p).iter().all(|(s, k, w)| owned_ok(dir, &ini.get(s, k).unwrap_or_default(), w))
 }
 
 /// The shipped language tables (`locales\*.ini`), from the package next to the launcher or from the checkout.
@@ -231,7 +245,10 @@ fn ensure_play_paths_on(dir: &Path, p: &Paths, screen: impl FnOnce() -> Option<(
     install_locales(dir, &p.repo, p.package.as_deref());
     changed |= sync_menu_language(dir, &mut ini, &p.lang);
     changed |= sync_update_opt_out(&mut ini, p.skip_update_check);
-    for (s, k, v) in owned(p) {
+    // An absolute value that still names the right place is rewritten as well (relative, when it is inside the run folder), so a
+    // folder set up by an older launcher becomes movable on its next Play.
+    for (s, k, w) in owned(p) {
+        let v = owned_value(dir, &w);
         if ini.get(s, k).unwrap_or_default().replace('\\', "/") != v {
             ini.set(s, k, &v);
             changed = true;
@@ -297,6 +314,100 @@ mod tests {
 
     fn output_of(game: &Path) -> Option<String> {
         load(&game.join(GAME_INI)).unwrap().get("fefw", "output")
+    }
+
+    /// The run folder holds the game code, mods and caches (as the release package does); the dump's romfs is elsewhere.
+    fn portable_paths(game: &Path, romfs: &Path) -> Paths {
+        Paths { romfs: romfs.to_path_buf(), ..paths_with(game, game) }
+    }
+
+    fn fs_value(game: &Path, section: &str, key: &str) -> Option<String> {
+        load(&game.join(GAME_INI)).unwrap().get(section, key)
+    }
+
+    #[test]
+    fn paths_inside_the_run_folder_are_written_relative() {
+        let game = tmp("portable-write");
+        let dump = tmp("portable-dump");
+        let p = portable_paths(&game, &dump.join("romfs"));
+        ensure_play_paths_on(&game, &p, || None).unwrap();
+        assert_eq!(fs_value(&game, "fs", "exefs").as_deref(), Some("./game/dump/exefs"));
+        assert_eq!(fs_value(&game, "fs", "mods").as_deref(), Some("./mods"));
+        assert_eq!(fs_value(&game, "nvn", "shader_cache").as_deref(), Some("./work/shaders/spirv"));
+        assert_eq!(fs_value(&game, "nvn", "bc7_cache").as_deref(), Some("./work/bc7_cache"));
+        // the dump outside the folder stays absolute
+        assert_eq!(fs_value(&game, "fs", "romfs"), Some(crate::dump::game_path(&dump.join("romfs"))));
+        assert_eq!(fs_value(&game, "aoc", "dir").unwrap_or_default(), "");
+        assert!(play_paths_ok(&game, &p));
+    }
+
+    #[test]
+    fn a_dump_given_relative_is_written_for_the_run_folder() {
+        // a dump named relative to the launcher's working directory: the game starts in the run folder, so the ini gets the full path
+        let game = tmp("portable-relative-dump");
+        let p = portable_paths(&game, Path::new("./some-dump/romfs"));
+        ensure_play_paths_on(&game, &p, || None).unwrap();
+        let full = std::env::current_dir().unwrap().join("some-dump").join("romfs");
+        assert!(crate::dump::same_place(&fs_value(&game, "fs", "romfs").unwrap(), &full, &game));
+        assert!(play_paths_ok(&game, &p));
+        assert!(play_paths_ok(&game, &Paths { romfs: full, ..p.clone() }));
+    }
+
+    #[test]
+    fn a_moved_run_folder_is_still_set_up() {
+        let old = tmp("portable-old");
+        let new = tmp("portable-new");
+        let dump = tmp("portable-moved-dump");
+        ensure_play_paths_on(&old, &portable_paths(&old, &dump.join("romfs")), || None).unwrap();
+        fs::copy(old.join(GAME_INI), new.join(GAME_INI)).unwrap();
+        let p = portable_paths(&new, &dump.join("romfs"));
+        assert!(play_paths_ok(&new, &p));
+        let before = fs::read_to_string(new.join(GAME_INI)).unwrap();
+        ensure_play_paths_on(&new, &p, || panic!("asked")).unwrap();
+        assert_eq!(fs::read_to_string(new.join(GAME_INI)).unwrap(), before, "nothing to rewrite");
+
+        // the dump moved as well, and Set up found it in its new place: only that value changes
+        let p = portable_paths(&new, &new.join("dump").join("romfs"));
+        assert!(!play_paths_ok(&new, &p));
+        ensure_play_paths_on(&new, &p, || panic!("asked")).unwrap();
+        assert_eq!(fs_value(&new, "fs", "romfs").as_deref(), Some("./dump/romfs"));
+        assert!(play_paths_ok(&new, &p));
+    }
+
+    #[test]
+    fn an_absolute_ini_of_an_older_launcher_counts_and_becomes_relative() {
+        let game = tmp("portable-absolute");
+        let dump = tmp("portable-absolute-dump");
+        let p = portable_paths(&game, &dump.join("romfs"));
+        // as older launchers wrote it, and with Windows separators
+        let abs = |x: &Path| crate::dump::game_path(x).replace('/', if cfg!(windows) { "\\" } else { "/" });
+        let text = format!(
+            "[fs]\nexefs = {}\nmain =\nromfs = {}\nmods = {}\nsave_dir = save\n[aoc]\ndir =\n[nvn]\nshader_cache = {}\nbc7_cache = {}\n",
+            abs(&p.plain_exefs()),
+            abs(&p.romfs),
+            abs(&p.mods()),
+            abs(&p.spirv()),
+            abs(&p.bc7())
+        );
+        fs::write(game.join(GAME_INI), &text).unwrap();
+        assert!(play_paths_ok(&game, &p), "an absolute ini that points at the right places is set up");
+        // the next Play makes it movable
+        ensure_play_paths_on(&game, &p, || panic!("asked")).unwrap();
+        assert_eq!(fs_value(&game, "fs", "exefs").as_deref(), Some("./game/dump/exefs"));
+        assert_eq!(fs_value(&game, "nvn", "shader_cache").as_deref(), Some("./work/shaders/spirv"));
+        // outside the run folder it stays absolute, with the slashes it had
+        assert_eq!(fs_value(&game, "fs", "romfs"), Some(abs(&p.romfs)));
+        assert!(play_paths_ok(&game, &p));
+
+        // one that points elsewhere (the folder before a move, written by an older launcher) is not
+        let elsewhere = text.replace(&abs(&p.mods()), &abs(&dump.join("mods")));
+        fs::write(game.join(GAME_INI), elsewhere).unwrap();
+        assert!(!play_paths_ok(&game, &p));
+        // nor is add-on content the dump does not have
+        ensure_play_paths_on(&game, &p, || panic!("asked")).unwrap();
+        assert!(play_paths_ok(&game, &p));
+        apply(&game, &[Edit { file: "game".into(), section: "aoc".into(), key: "dir".into(), value: "./dlc".into() }]).unwrap();
+        assert!(!play_paths_ok(&game, &p));
     }
 
     #[test]

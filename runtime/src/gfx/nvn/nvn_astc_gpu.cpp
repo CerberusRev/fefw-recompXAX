@@ -1456,6 +1456,12 @@ bool astc_gpu_pending(const Texture* t) {
     return false;
 }
 
+void astc_gpu_pending_textures(std::unordered_set<const Texture*>& out) {
+    const State& s = S();
+    for (const Work& w : s.q)
+        if (w.t) out.insert(w.t.get());
+}
+
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged) {
     State& s = S();
     bool kind_ok = false;

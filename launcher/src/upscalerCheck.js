@@ -15,7 +15,7 @@ async function missingFiles(isLinux) {
   const g = data.game || {};
   // the runtime's own reading of the values (framegen.cpp fg_setting, temporal_dlss.cpp, api_dlss_replay.cpp): 1/2 are DLSS frame generation, 3 is FSR 3
   const up = String(g['dlss.upscaler'] ?? 'taau').trim().toLowerCase();
-  const upscaler = up === 'fsr' ? 'fsr3' : up;
+  const upscaler = up === 'fsr' || up === 'fsr4' ? 'fsr3' : up;
   const fgRaw = String(g['dlss.frame_gen'] ?? '0').trim().toLowerCase();
   // on Linux, LSFG-VK forces NXRT_DLSS_FRAME_GEN=0, so built-in frame generation files are not needed while it is on
   const frameGen = isLinux && cfg.lsfg ? '0' : ['1', '2', 'dlss', 'dlssg', 'on'].includes(fgRaw) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(fgRaw) ? 'fsr3' : '0';
@@ -28,7 +28,7 @@ async function missingFiles(isLinux) {
   const need = (feature, file, kind, setting, dir = dirs[kind]) => { if (!file.found) missing.push({ feature, detail: file.detail, kind, setting, dir }); };
   if (frameGen === 'dlss') need(t('settings.files.dlssFrameGen'), r.dlss_framegen, 'dlss_framegen', 'frame_gen');
   if (upscaler === 'dlss') need(t('settings.files.dlss'), r.dlss, 'dlss', 'upscaler');
-  if (upscaler === 'fsr3') need(`FSR 3 ${t('settings.files.upscaling').toLowerCase()}`, r.fsr_upscaling, 'fsr', 'upscaler');
+  if (upscaler === 'fsr3') need(`FSR ${t('settings.files.upscaling').toLowerCase()}`, r.fsr_upscaling, 'fsr', 'upscaler');
   if (frameGen === 'fsr3') need(`FSR 3 ${t('settings.files.frameGen').toLowerCase()}`, r.fsr_framegen, 'fsr', 'frame_gen', g['dlss.frame_gen_dll'] || dirs.fsr);
   if (upscaler === 'xess') need(t('settings.files.xess'), r.xess, 'xess', 'upscaler');
   return { missing };

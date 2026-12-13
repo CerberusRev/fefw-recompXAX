@@ -112,6 +112,9 @@ jobs:
       - name: Build script mod sites tests
         run: python game-build/release/mod_sites_test.py
 
+      - name: Build script ExeFS patch tests
+        run: python game-build/release/exefs_gap_test.py
+
   translations:
     runs-on: ubuntu-latest
     steps:

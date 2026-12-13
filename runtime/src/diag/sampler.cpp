@@ -64,6 +64,7 @@ struct State {
     double hz = 0;
     double hitch_ms = 0;                 // [prof] hitch_ms: only samples of frames older than this, labelled by frame
     uint64_t total = 0, waiting = 0;
+    uint64_t walk_faults = 0;            // stack walks that faulted (capture_stack_guarded): samples cut short
     FILE* f = nullptr;
     std::unordered_map<uint64_t, std::string> cache;
 };
@@ -128,7 +129,9 @@ void loop() {
             CONTEXT tc{};
             tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             if (GetThreadContext(h, &tc)) {
-                batch[i].n = static_cast<uint8_t>(detail::capture_stack(&tc, batch[i].frames, kDepth));
+                bool faulted = false;
+                batch[i].n = static_cast<uint8_t>(detail::capture_stack_guarded(h, &tc, batch[i].frames, kDepth, &faulted));
+                s.walk_faults += faulted ? 1 : 0;   // a walk through a half-built frame: the sample keeps the frames before it
                 batch[i].waiting = after_syscall(tc.Rip) ? 1 : 0;
                 ok[i] = batch[i].n > 0;
             }
@@ -285,7 +288,8 @@ void prof_sampler_stop() {
         std::fclose(s.f);
         s.f = nullptr;
     }
-    NXLOG_I("prof", "sampling profiler: samples written to %s", s.out.c_str());
+    NXLOG_I("prof", "sampling profiler: samples written to %s (%llu stack walks faulted and were cut short)", s.out.c_str(),
+            static_cast<unsigned long long>(s.walk_faults));
 }
 
 bool prof_sampler_running() {

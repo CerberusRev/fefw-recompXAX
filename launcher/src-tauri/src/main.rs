@@ -79,8 +79,30 @@ struct Config {
     lsfg_performance: bool,
 }
 
+/// Under RecompLauncher (RECOMPLAUNCHER=1 and its data folder, RECOMPLAUNCHER_DATA): `<data>/launcher`, where the window keeps
+/// launcher.json and its webview's data in place of the user's config and local data folders, so nothing is written outside the
+/// game's folders. None started any other way: those places stay as they are.
+pub(crate) fn recomplauncher_dir() -> Option<PathBuf> {
+    recomplauncher_dir_from(|k| std::env::var_os(k))
+}
+
+fn recomplauncher_dir_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("RECOMPLAUNCHER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    var("RECOMPLAUNCHER_DATA").map(PathBuf::from).filter(|p| p.is_absolute()).map(|d| d.join("launcher"))
+}
+
+/// The folder of launcher.json and the window's other small files: Tauri's app_config_dir(), or recomplauncher_dir().
+fn app_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    match recomplauncher_dir() {
+        Some(d) => Ok(d),
+        None => app.path().app_config_dir().map_err(|e| e.to_string()),
+    }
+}
+
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let dir = app_config_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     Ok(dir.join("launcher.json"))
 }
@@ -767,7 +789,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         extra_env = lsfg::env(Path::new(&st.dll), cfg.lsfg_multiplier, &cfg.lsfg_flow_scale, cfg.lsfg_performance);
     }
     let report_opts = report::Options {
-        config_dir: app.path().app_config_dir().ok(),
+        config_dir: app_config_dir(&app).ok(),
         dump_dir: cfg.dump_dir.clone(),
         launcher_dir: exe_dir(),
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -780,7 +802,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
 
 /// Where the controller volumes to put back are kept (pad_volume.rs).
 fn pad_volume_file(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join("pad-volume.json"))
+    app_config_dir(app).ok().map(|d| d.join("pad-volume.json"))
 }
 
 /// Opens LSFG-VK's install instructions in the browser (Settings, when the layer is missing). A fixed address, nothing from the page.
@@ -885,8 +907,13 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn stop_game(app: AppHandle) -> Result<(), String> {
+    play::stop(&app)
+}
+
+#[tauri::command]
 fn game_status(state: State<play::PlayState>) -> play::Status {
-    state.0.lock().unwrap().clone()
+    state.status()
 }
 
 #[tauri::command]
@@ -1016,9 +1043,13 @@ async fn pick_mod_archive(app: AppHandle) -> Option<String> {
 async fn inspect_mod_source(app: AppHandle, path: String) -> Result<mod_install::InstallPreview, String> {
     let cfg = load_config(&app);
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let setup_paths = paths(&cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
     let mods_dir = game_dir.join("mods");
     let source = PathBuf::from(path);
-    tauri::async_runtime::spawn_blocking(move || mod_install::inspect_source(&mods_dir, &source)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect_source_for_build(&mods_dir, &source, &main_bid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -1074,10 +1105,12 @@ async fn download_remote_mod(
 ) -> Result<mod_install::InstallPreview, String> {
     let cfg = load_config(&app);
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let setup_paths = paths(&cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
     let mods_dir = game_dir.join("mods");
     let app_ev = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        mod_browse::download_and_inspect(&mods_dir, &item, &file, |prog| {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, &main_bid, |prog| {
             let _ = app_ev.emit("mod-download-progress", prog);
         })
     })
@@ -1120,6 +1153,12 @@ fn current_version(own: String) -> String {
         .unwrap_or_else(|| update::BUILD_ID.map(String::from).unwrap_or(own))
 }
 
+/// Whether RecompLauncher installs and updates the game (update::managed): the window then skips its quiet check at start.
+#[tauri::command]
+fn update_managed() -> bool {
+    update::managed()
+}
+
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<update::Check, String> {
     let current = current_version(app.package_info().version.to_string());
@@ -1154,7 +1193,7 @@ fn start_update(
     if setup_state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
-    if play_state.0.lock().unwrap().state == "running" {
+    if play_state.is_running() {
         return Err("The game is running. Close it first.".into());
     }
     let lock;
@@ -1255,11 +1294,27 @@ fn prepare_fail(msg: &str) -> i32 {
     1
 }
 
+/// Whether the release package in `install` was set up before (`fefw.ini` written, translated shaders present and current) and its
+/// tools would not build fefw.exe again. Only reads, so it needs no install lock.
+fn already_built_in(install: &Path, build_current: impl FnOnce(&Path) -> bool) -> bool {
+    is_package_dir(install) && install.join(settings::GAME_INI).is_file() && setup::package_shaders_ok(install) && build_current(install)
+}
+
+fn already_built() -> bool {
+    already_built_in(&exe_dir(), |install| update::rebuild_needed(install, install).0 == Some(false))
+}
+
 /// --prepare --game <dump folder or .nup> [--dlc <folder of add-ons>]: the same setup the Setup page runs (setup::run), without a window.
+/// Without --game it only checks: done when the package was set up before and is current.
 /// Prints `progress <0..1> <text>` lines; returns the exit code.
 fn prepare_headless(game: Option<String>, dlc: Option<String>) -> i32 {
     let game = match game.filter(|g| !g.trim().is_empty()) {
         Some(g) => g,
+        // without the copy: done when the package's fefw.exe is set up and current (nothing to build after an update)
+        None if already_built() => {
+            out_line("progress 1 Already built");
+            return 0;
+        }
         None => return prepare_fail("--prepare needs --game <dump folder or .nup file>."),
     };
     if let Some(why) = cpu::check() {
@@ -1381,6 +1436,14 @@ fn main() {
         .manage(Arc::new(update::Shared::default()))
         .manage(Arc::new(fetch::Shared::default()))
         .setup(|app| {
+            // the window of tauri.conf.json (create: false), made here so that under RecompLauncher its webview keeps its data in
+            // recomplauncher_dir() rather than the user's local data folder
+            let conf = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("no main window in tauri.conf.json")?;
+            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &conf)?;
+            if let Some(dir) = recomplauncher_dir() {
+                window = window.data_directory(dir.join("webview"));
+            }
+            window.build()?;
             // a controller volume an earlier session could not put back; not while a game it was raised for may still run
             if let Some(file) = pad_volume_file(app.handle()).filter(|_| cfg!(target_os = "linux")) {
                 if !headless::game_running(&headless::install_dirs(&load_config(app.handle()))) {
@@ -1434,6 +1497,7 @@ fn main() {
             start_setup,
             cancel_setup,
             play,
+            stop_game,
             platform,
             lsfg_status,
             open_lsfg_install,
@@ -1460,6 +1524,7 @@ fn main() {
             open_external_url,
             open_setup_log,
             check_update,
+            update_managed,
             update_status,
             start_update,
             cancel_update,
@@ -1471,10 +1536,73 @@ fn main() {
         .expect("error while running the launcher");
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn already_built_requires_package_ini_shaders_and_current_build() {
+        let base = std::env::temp_dir().join(format!("fefw-already-built-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("tools/build")).unwrap();
+        std::fs::write(install.join("tools/build/fefw_build.py"), "").unwrap();
+        std::fs::write(install.join(settings::GAME_INI), "[fs]\nromfs = ./dump/romfs\n").unwrap();
+        std::fs::create_dir_all(install.join("shader_cache/spirv")).unwrap();
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+        let stamp = serde_json::json!({
+            "complete": true,
+            "translator_version": setup::SHADER_TRANSLATOR_VERSION,
+            "romfs": "./dump/romfs",
+            "crashed": 0,
+            "no_float64": setup::no_float64(),
+        });
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+
+        assert!(already_built_in(&install, |_| true));
+        assert!(!already_built_in(&install, |_| false));
+
+        // Clearing spirv/results.tsv or setup.json makes already_built fail before running fefw_build.py --check
+        std::fs::remove_file(install.join("shader_cache/spirv/results.tsv")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run without results.tsv")));
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+
+        std::fs::remove_file(install.join("shader_cache/setup.json")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run without setup.json")));
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+
+        std::fs::remove_dir_all(install.join("shader_cache")).unwrap();
+        assert!(!already_built_in(&install, |_| panic!("build check should not run after clearing shader_cache")));
+
+        // Restoring shaders and removing fefw.ini or package tools also fails
+        std::fs::create_dir_all(install.join("shader_cache/spirv")).unwrap();
+        std::fs::write(install.join("shader_cache/spirv/results.tsv"), "h\n").unwrap();
+        std::fs::write(install.join("shader_cache/setup.json"), stamp.to_string()).unwrap();
+        std::fs::remove_file(install.join(settings::GAME_INI)).unwrap();
+        assert!(!already_built_in(&install, |_| true));
+        std::fs::write(install.join(settings::GAME_INI), "").unwrap();
+        std::fs::remove_file(install.join("tools/build/fefw_build.py")).unwrap();
+        assert!(!already_built_in(&install, |_| true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn window_files_go_to_recomplauncher_data_only_under_it() {
+        let data = if cfg!(windows) { "C:\\games\\fefw\\recompdata" } else { "/games/fefw/recompdata" };
+        let env =
+            |pairs: Vec<(&'static str, &'static str)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| std::ffi::OsString::from(v));
+        assert_eq!(
+            recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1"), ("RECOMPLAUNCHER_DATA", data)])),
+            Some(PathBuf::from(data).join("launcher"))
+        );
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER_DATA", data)])), None, "not started by RecompLauncher: the usual places");
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1")])), None, "no data folder: the usual places");
+        assert_eq!(recomplauncher_dir_from(env(vec![("RECOMPLAUNCHER", "1"), ("RECOMPLAUNCHER_DATA", "recompdata")])), None, "not absolute");
+        assert_eq!(recomplauncher_dir_from(env(vec![])), None);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolve_exe_dir_handles_unpacked_and_mounted_appimage() {
         let base = std::env::temp_dir().join(format!("fefw-exe-dir-test-{}", std::process::id()));

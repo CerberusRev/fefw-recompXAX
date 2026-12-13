@@ -532,7 +532,10 @@ struct Renderer::Impl {
     }
 
     bool recreate(uint32_t want_w, uint32_t want_h) {
-        dev->wait_idle();
+        // A device lost here must be reported: a failed rebuild leaves `dirty` set and begin_frame returns before the fence wait, acquire and
+        // submit that report it, so the window stayed black for good with no report (a GPU reset during alt-tab, a resize, or after three
+        // 1 s fence timeouts).
+        if (const VkResult wr = dev->wait_idle(); wr == VK_ERROR_DEVICE_LOST) device_lost("vkDeviceWaitIdle (swapchain rebuild)", wr, st.frames);
         if (headless) {
             destroy_targets();
             extent = {want_w, want_h};
@@ -573,7 +576,10 @@ struct Renderer::Impl {
         VkPhysicalDevice pd = dev->physical();
         VkSurfaceKHR surf = dev->surface();
         VkSurfaceCapabilitiesKHR caps;
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps) != VK_SUCCESS) return false;
+        if (const VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps); cr != VK_SUCCESS) {
+            if (cr == VK_ERROR_DEVICE_LOST) device_lost("vkGetPhysicalDeviceSurfaceCapabilitiesKHR (swapchain rebuild)", cr, st.frames);
+            return false;
+        }
         uint32_t n = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, nullptr);
         supported_modes.assign(n, VK_PRESENT_MODE_FIFO_KHR);
@@ -667,6 +673,7 @@ struct Renderer::Impl {
         swapchain = VK_NULL_HANDLE;
         if (r != VK_SUCCESS) {
             NXLOG_E(kTag, "vkCreateSwapchainKHR failed (%d)", static_cast<int>(r));
+            if (r == VK_ERROR_DEVICE_LOST) device_lost("vkCreateSwapchainKHR (swapchain rebuild)", r, st.frames);
             return false;
         }
         swapchain = fresh;

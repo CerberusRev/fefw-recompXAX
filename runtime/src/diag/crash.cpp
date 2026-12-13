@@ -125,6 +125,36 @@ bool readable(uint64_t addr, uint64_t n) {
     return true;
 }
 
+// Reads a NUL-terminated string from host memory across per-page VirtualQuery checks without ever faulting.
+std::string read_cstr_safe(uint64_t addr, size_t max_len) {
+    if (!addr || !max_len) return {};
+    constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    std::string out;
+    out.reserve(std::min<size_t>(max_len, 128));
+    uint64_t p = addr;
+    size_t left = max_len;
+    while (left > 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(p)), &mbi, sizeof mbi)) break;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & kReadable)) break;
+        const uint64_t next = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
+        if (next <= p) break;
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(next - p, left));
+        const char* src = reinterpret_cast<const char*>(static_cast<uintptr_t>(p));
+        const void* nul = std::memchr(src, '\0', chunk);
+        const size_t take = nul ? static_cast<size_t>(static_cast<const char*>(nul) - src) : chunk;
+        for (size_t i = 0; i < take; ++i) {
+            const char ch = src[i];
+            out.push_back((ch == '\r' || ch == '\n') ? ' ' : ch);
+        }
+        if (nul) break;
+        p += chunk;
+        left -= chunk;
+    }
+    return out;
+}
+
 // <exe path without extension>_crash.txt
 std::string default_report_path() {
     char exe[1024] = {};
@@ -200,6 +230,21 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         } else appendf(out, "  host page: VirtualQuery failed error=%lu\n", GetLastError());
         out += mem::describe_page(addr);
         out += mem::ww::describe_page(addr);
+    } else if (rec->ExceptionCode == kTrapCode && rec->NumberParameters >= 2) {
+        const std::string msg = read_cstr_safe(static_cast<uint64_t>(rec->ExceptionInformation[0]), 512);
+        const uint64_t target = static_cast<uint64_t>(rec->ExceptionInformation[1]);
+        if (!msg.empty())
+            appendf(out, "  trap: %s (0x%llx)\n", msg.c_str(), static_cast<unsigned long long>(target));
+        else
+            appendf(out, "  trap address: 0x%llx\n", static_cast<unsigned long long>(target));
+    } else if (rec->ExceptionCode == kUntranslatedCode && rec->NumberParameters >= 3) {
+        const uint64_t pc = static_cast<uint64_t>(rec->ExceptionInformation[0]);
+        const uint32_t insn = static_cast<uint32_t>(rec->ExceptionInformation[1]);
+        const std::string msg = read_cstr_safe(static_cast<uint64_t>(rec->ExceptionInformation[2]), 256);
+        if (!msg.empty())
+            appendf(out, "  instruction at 0x%llx: %08x (%s)\n", static_cast<unsigned long long>(pc), insn, msg.c_str());
+        else
+            appendf(out, "  instruction at 0x%llx: %08x\n", static_cast<unsigned long long>(pc), insn);
     }
 
     // If a Vulkan call already failed before the exception, surface it here; always include process/system memory

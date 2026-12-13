@@ -84,6 +84,18 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
+SDL is built with one local change, marked as such in the file it changes: `cmake/sdl_switch2_checked.cmake` patches
+`src/joystick/hidapi/SDL_hidapi_switch2.c` at configure time, so that `SDL_SendJoystickEffect` takes a raw 64-byte HD Rumble 2
+report (0x02) for the Switch 2 Pro Controller on USB and queues it like the driver's own rumble reports.
+
+### libusb (LGPL-2.1-or-later)
+
+libusb 1.0.30 (https://libusb.info), Copyright the libusb authors (listed in `AUTHORS` of the source archive). Its Windows backend is
+built from the pinned source archive (`cmake/gfx_deps.cmake`) and linked statically: SDL's HIDAPI layer reaches the Switch 2 controllers
+on a USB cable through it. libusb is free software under the GNU Lesser General Public License, version 2.1 or (at your option) any
+later version; the licence text is `COPYING` in the source archive. It is used unchanged, and the complete source of this runtime,
+including the build files that fetch and build libusb, is published under the GPL-3.0-or-later.
+
 ### volk (MIT)
 
 Copyright (c) 2018-2026 Arseny Kapoulkine. MIT licence, same text as the Wonder notice above.
@@ -282,8 +294,8 @@ Files: `third_party/nvidia_streamline/include/` (unmodified). Copyright (c) NVID
 ## RenHDrum 0.6.0 (MIT OR Apache-2.0)
 
 `renhdrum.dll` (the upstream v0.6.0 release binary, https://github.com/trzz1214/RenHDrum/releases/tag/v0.6.0; sha256
-`1e266ce970876c025dadba5780fde00f081c5f6dd474b9946af3cea7cbca6026`) is the HD Rumble, DualSense haptics and Xbox four-motor
-engine that `src/gfx/haptic.cpp` loads at run time with `LoadLibraryExW` from the executable's own folder. Since 0.4.0 the
+`1e266ce970876c025dadba5780fde00f081c5f6dd474b9946af3cea7cbca6026`) is the HD Rumble, Switch 2 Pro Controller HD Rumble 2,
+DualSense haptics and Xbox four-motor engine that `src/gfx/haptic.cpp` loads at run time with `LoadLibraryExW` from the executable's own folder. Since 0.4.0 the
 upstream build links the C runtime statically, so the release binary imports only `KERNEL32.dll`, `ntdll.dll` and
 `api-ms-win-core-synch-l1-2-0.dll` and is shipped as it is: the haptics do not need the Visual C++ redistributable.
 `haptic.cpp` accepts any 0.6.x library (`renhdrum_version()` on the 0x0006xx branch).
@@ -293,7 +305,7 @@ release package: the haptics work without the player installing anything. Delete
 two-motor rumble.
 
 The file is used unmodified through its C ABI (`renhdrum_engine_*`, `renhdrum_dualsense_dsp_*`,
-`renhdrum_hd_haptics_speaker_block`, `renhdrum_xbox_rumble_*`, `renhdrum_set_nx2_mode`); no RenHDrum source is compiled into this project and nothing is linked. Its GPL-3.0 `integrations/brontide/` patches are not used.
+`renhdrum_hd_haptics_speaker_block`, `renhdrum_xbox_rumble_*`, `renhdrum_pro2_*`, `renhdrum_set_nx2_mode`); no RenHDrum source is compiled into this project and nothing is linked. Its GPL-3.0 `integrations/brontide/` patches are not used.
 
 Copyright (c) 2026 Three-Dola. Licence texts: `third_party/renhdrum/LICENSE-MIT` and `third_party/renhdrum/LICENSE-APACHE`;
 the upstream NOTICE, including its MIT-licensed Ryujinx/Ryuhdr heritage and the dekuNukem and Switchbrew documentation

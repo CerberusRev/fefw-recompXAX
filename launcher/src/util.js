@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
   createIcons,
-  Play, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
+  Play, Square, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,
@@ -10,7 +10,7 @@ import {
 } from 'lucide';
 
 const ICONS = {
-  Play, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
+  Play, Square, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,

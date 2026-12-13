@@ -14,8 +14,8 @@ namespace nxrt::render_status {
 
 // The host upscaler of [dlss] upscaler. Auto is a choice, never a backend that runs.
 enum class Backend : uint8_t { Unknown = 0, Auto, Taau, Bilinear, Fsr3, Dlss, Xess };
-const char* backend_name(Backend b);   // "TAAU", "Bilinear", "FSR 3.1", "DLSS", "XeSS"; "Auto" / "unknown" for the other two
-Backend backend_from_id(const char* id);   // "taau", "bilinear", "fsr3", "dlss", "xess", "auto"
+const char* backend_name(Backend b);   // "TAAU", "Bilinear", "FSR", "DLSS", "XeSS"; "Auto" / "unknown" for the other two
+Backend backend_from_id(const char* id);   // "taau", "bilinear", "fsr3" / "fsr4" / "fsr", "dlss", "xess", "auto"
 
 // What frame generation is doing, from the backend's own lifecycle and its measured presents.
 enum class FrameGen : uint8_t {
@@ -39,6 +39,7 @@ struct Snapshot {
     bool seen = false;               // an evaluation has run: the upscaler fields below are meaningful
     Backend configured = Backend::Unknown;
     Backend actual = Backend::Unknown;
+    char detail[64] = {};            // running backend's reported name (e.g. "FSR 4.1.2", "FSR 3.1.6"); empty when backend_name(actual) is enough
     bool fallback = false;           // configured did not run, actual did
     char reason[128] = {};           // why it fell back, in the words the log used; empty when it did not
     int render_w = 0, render_h = 0;  // the evaluation's input extent
@@ -64,7 +65,7 @@ Snapshot snapshot();
 
 // ---- writers (any thread: each call takes the mutex) -----------------------------------------------------------------------------
 // The evaluation that just ran. Cheap to call every frame: it writes only when something changed or 200 ms passed.
-void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h);
+void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h, const char* detail = "");
 void set_fallback(bool fallback, const char* reason = "");   // the configured backend did not run: the reason is the log's own wording
 void set_screen(int w, int h);
 // shown_frames is what the backend presented (the game's frames included), game_frames the game's own count in the same window.

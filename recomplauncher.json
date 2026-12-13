@@ -20,7 +20,7 @@
     "inputs": [
         {
             "id": "game",
-            "label": "Your decrypted dump of Fire Emblem: Fortune's Weave for Nintendo Switch 2 at update 131072: a folder with exefs/ and romfs/ (or base/ and updates/<version>/), or its .nup package.",
+            "label": "Your game (.nup, or a dump folder): Fire Emblem: Fortune's Weave for Nintendo Switch 2 at update 131072, as its .nup package or a decrypted dump folder with exefs/ and romfs/ (in a dump with base/ and updates/, pick its updates/<version>/ folder).",
             "role": "game",
             "formats": [
                 {
@@ -39,7 +39,7 @@
         },
         {
             "id": "dlc",
-            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside your game dump.",
+            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside the folder you picked for the game; if you picked updates/<version>/, pick your dump's dlc folder here.",
             "role": "dlc",
             "optional": true,
             "formats": [
@@ -67,7 +67,10 @@
     "start": {
         "program": [
             "fefw.exe"
-        ]
+        ],
+        "env": {
+            "NXRT_UPDATE_CHECK": "false"
+        }
     },
     "exit_codes": {
         "10": "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.",
@@ -180,7 +183,7 @@
         {
             "id": "upscaler",
             "label": "Upscaler",
-            "help": "TAAU works out of the box with no extra files. FSR 3 and XeSS download their vendor files on demand; DLSS needs NVIDIA's Streamline files. If a file is missing the game falls back to TAAU.",
+            "help": "TAAU works out of the box with no extra files. FSR (uses FSR 4 on supported AMD GPUs, FSR 3 elsewhere) and XeSS download their vendor files on demand; DLSS needs NVIDIA's Streamline files. If a file is missing the game falls back to TAAU.",
             "group": "Graphics",
             "defaults": {
                 "dlss/upscaler": "taau"
@@ -199,7 +202,7 @@
                     }
                 },
                 {
-                    "label": "AMD FSR 3 (needs AMD's files)",
+                    "label": "AMD FSR 3 / 4 (needs AMD's files)",
                     "set": {
                         "dlss/upscaler": "fsr3"
                     }
@@ -350,6 +353,36 @@
                     "label": "Off (stretch 16:9)",
                     "set": {
                         "fefw/ultrawide": "off"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "ultrawide_hud",
+            "label": "Ultrawide HUD",
+            "help": "Moves gameplay HUD corners (minimap, date, controls, battle and world-map widgets) outward on an ultrawide output. 16:9 keeps everything centred (required for mouse-clicking corner HUD items); 21:9 caps 32:9 HUDs to 21:9; Full width pushes HUD corners to the edges. Menus, dialogue and movies stay 16:9.",
+            "group": "Display",
+            "advanced": true,
+            "defaults": {
+                "fefw/ultrawide_hud": "16:9"
+            },
+            "choices": [
+                {
+                    "label": "16:9 (centred, default)",
+                    "set": {
+                        "fefw/ultrawide_hud": "16:9"
+                    }
+                },
+                {
+                    "label": "21:9",
+                    "set": {
+                        "fefw/ultrawide_hud": "21:9"
+                    }
+                },
+                {
+                    "label": "Full width",
+                    "set": {
+                        "fefw/ultrawide_hud": "wide"
                     }
                 }
             ]
@@ -706,6 +739,30 @@
                     "label": "Off",
                     "set": {
                         "input/jc2_mouse": "off"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "mouse_style",
+            "label": "Mouse style",
+            "help": "PC mouse: the pointer stays visible, the map cursor goes where you point, menus select what you point at and the wheel steps through lists. The game's Joy-Con 2 mouse: moving the mouse works like a stick.",
+            "group": "Controls",
+            "advanced": true,
+            "defaults": {
+                "fefw/mouse_style": "pc"
+            },
+            "choices": [
+                {
+                    "label": "PC mouse (point and click)",
+                    "set": {
+                        "fefw/mouse_style": "pc"
+                    }
+                },
+                {
+                    "label": "The game's Joy-Con 2 mouse",
+                    "set": {
+                        "fefw/mouse_style": "game"
                     }
                 }
             ]

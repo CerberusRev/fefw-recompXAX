@@ -4,13 +4,18 @@
 
 #include <SDL3/SDL.h>
 #include <windows.h>
+#include <setupapi.h>
 #include <xinput.h>
 
 #include <cstdio>
+#include <cwchar>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "nxrt/log.h"
+
+#pragma comment(lib, "setupapi.lib")
 
 namespace nxrt::platform::pad_diag {
 namespace {
@@ -112,6 +117,41 @@ int xinput_slots() {
         if (get(i, 0, &caps) == ERROR_SUCCESS) mask |= 1 << i;
     }
     return mask;
+}
+
+bool switch2_in_use(unsigned product) {
+    wchar_t want[48];
+    std::swprintf(want, std::size(want), L"USB\\VID_057E&PID_%04X&MI_01\\", product & 0xFFFFu);
+    const HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    bool in_use = false;
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof dev;
+    for (DWORD i = 0; !in_use && SetupDiEnumDeviceInfo(set, i, &dev); ++i) {
+        wchar_t id[256] = {};
+        if (!SetupDiGetDeviceInstanceIdW(set, &dev, id, static_cast<DWORD>(std::size(id)), nullptr) ||
+            _wcsnicmp(id, want, std::wcslen(want)) != 0)
+            continue;
+        // The interface's path is the instance id with '#' for '\', then the interface GUID WinUSB registered it under (the first
+        // of DeviceInterfaceGUIDs, from the pad's own descriptors).
+        wchar_t guid[256] = {};
+        DWORD size = sizeof guid - sizeof(wchar_t);
+        const HKEY key = SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (key == INVALID_HANDLE_VALUE) continue;
+        const bool have =
+            RegQueryValueExW(key, L"DeviceInterfaceGUIDs", nullptr, nullptr, reinterpret_cast<BYTE*>(guid), &size) == ERROR_SUCCESS;
+        RegCloseKey(key);
+        if (!have || guid[0] != L'{') continue;
+        std::wstring path = std::wstring(L"\\\\?\\") + id + L"#" + guid;
+        for (size_t k = 4; k < path.size(); ++k)
+            if (path[k] == L'\\') path[k] = L'#';
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        else in_use = GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return in_use;
 }
 
 void log_environment() {

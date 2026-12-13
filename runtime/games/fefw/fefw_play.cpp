@@ -15,7 +15,7 @@
 // nn::oe::GetProgramTotalActiveTime), with the target and the last step. 1.00x is the right speed. The clock is sampled every second
 // whatever the period: the F1 menu (fefw_menu.cpp) shows it through clock_info() and changes the period live (set_clock_log).
 //
-// Map cursor. game::map::Cursor::Impl::Tick (0x735020, the battle map and world map cursor) moves the cursor each frame by the stick (dead
+// Map cursor. game::map::Cursor::Impl::Tick (0x735020, the battle map cursor; the world map has a cursor of its own, see fefw_mapmouse.cpp) moves the cursor each frame by the stick (dead
 // zone 0.25) times 5 * 60 / target / a tuning value, twice that while Y is held (input flags bit 3): it counts the target frame rate, not the
 // time the frame took, so whenever the game runs below its target (fps60 or fps120 not reached, a heavy scene, a slow PC) the cursor slows down
 // with it while the game clock does not (#40). [fefw] cursor_real_time = 1 (default) puts the time manager's step of the frame (the same 60 /

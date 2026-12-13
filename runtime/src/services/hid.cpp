@@ -103,6 +103,9 @@ struct Jc2Feed {
     float wheel_x = 0, wheel_y = 0;     // notches not yet sampled
     float dx = 0, dy = 0;               // motion not yet sampled (pointer-range units)
     float wake = 0;                     // raw counts not yet sampled (the wake test)
+    float look_dx = 0, look_dy = 0;     // raw counts not yet taken by a game layer's camera (jc2_mouse_take_look)
+    float layer_wheel = 0;              // wheel notches not yet taken by a game layer (jc2_mouse_take_wheel)
+    uint32_t layer_presses = 0;         // buttons pressed and not yet taken by a game layer (jc2_mouse_take_presses)
     uint32_t presses = 0;               // buttons pressed and not yet sampled
     uint64_t other_seq = 0;             // jc2_mouse_other_input calls
 };
@@ -113,6 +116,12 @@ Jc2Feed& feed() {
 std::atomic<int> g_jc2_mode{-1};          // -1: not read from the config yet
 std::atomic<bool> g_jc2_request{false};
 std::atomic<bool> g_jc2_listed{false};    // the game set up Nmouse and the device is in its handle table
+std::atomic<bool> g_jc2_hold{false};      // jc2_mouse_hold_motion: the host's motion does not reach the game
+std::atomic<bool> g_jc2_defer{false};
+std::atomic<uint64_t> g_jc2_defer_gen{0};       // jc2_mouse_defer_clicks calls (one a game frame)
+std::atomic<bool> g_jc2_cancel{false};          // jc2_mouse_cancel_clicks, until play mode takes it
+std::atomic<uint64_t> g_jc2_lift_until{0};      // jc2_mouse_lift: the mouse is lifted until then (now_ns)
+std::atomic<uint32_t> g_jc2_hold_buttons{0};   // jc2_mouse_hold_buttons: these buttons do not reach the game     // jc2_mouse_defer_clicks: a new left click waits
 std::atomic<bool> g_jc2_active{false};    // last sampled "on its surface"
 std::atomic<float> g_jc2_wake{8.0f};      // [mouse] jc2_wake: raw counts within kWakeWindowNs that put the mouse on its surface
 std::atomic<uint64_t> g_jc2_engages{0}, g_jc2_lifts{0}, g_jc2_recentres{0};
@@ -531,6 +540,9 @@ void sample_nmouse(HidState& s, const InputSnapshot&) {
         s.nm_wake = 0;
     } else if (!fresh) {
         // no feed for a while (the game is loading or stalled): nothing changes hands
+    } else if (t < g_jc2_lift_until.load(std::memory_order_relaxed)) {
+        in_use = false;          // the game layer lifted it for a moment (jc2_mouse_lift), also in On mode
+        s.nm_wake = 0;
     } else if (on_mode) {
         in_use = true;
     } else if (other_used) {
@@ -557,7 +569,7 @@ void sample_nmouse(HidState& s, const InputSnapshot&) {
         s.nm_py = std::clamp(s.nm_py + dy, 0.f, static_cast<float>(s.nm_h - 1));
         ns.wheel_x = static_cast<int32_t>(std::lround(wx * 120.f));
         ns.wheel_y = static_cast<int32_t>(std::lround(wy * 120.f));
-        ns.buttons = buttons;
+        ns.buttons = buttons & ~g_jc2_hold_buttons.load(std::memory_order_relaxed);
         ns.attributes = kNmAttrConnected;
     }
     // the pointer keeps its fraction here; the state carries whole units
@@ -1290,6 +1302,7 @@ struct PointerHandover {
     std::mutex mu;
     float host_u = 0, host_v = 0;
     bool host = false;
+    bool host_free = false;      // the last feed had the Windows pointer over the picture (not captured)
     float ret_u = 0, ret_v = 0;
     bool ret = false;
 };
@@ -1326,14 +1339,21 @@ void jc2_mouse_feed(const HostMouse& m) {
     f.m = m;
     f.wheel_x += m.wheel_x;
     f.wheel_y += m.wheel_y;
-    f.dx += m.dx;
-    f.dy += m.dy;
+    if (!services::g_jc2_hold.load(std::memory_order_relaxed)) {     // held: the game layer steers the motion (jc2_mouse_inject)
+        f.dx += m.dx;
+        f.dy += m.dy;
+    }
     f.wake += m.wake;
+    f.look_dx += m.raw_dx;
+    f.look_dy += m.raw_dy;
+    f.layer_wheel += m.wheel_y;
+    f.layer_presses |= m.presses;
     f.presses |= m.presses;
     f.last_ns = services::now_ns();
+    PointerHandover& h = handover();
+    std::lock_guard<std::mutex> lk2(h.mu);
+    h.host_free = m.pointer;
     if (m.pointer) {
-        PointerHandover& h = handover();
-        std::lock_guard<std::mutex> lk2(h.mu);
         h.host_u = m.u;
         h.host_v = m.v;
         h.host = true;
@@ -1349,6 +1369,12 @@ bool jc2_mouse_host_pointer(float* u, float* v) {
         *v = h.host_v;
     }
     return h.host;
+}
+
+bool jc2_mouse_pointer_free() {
+    PointerHandover& h = handover();
+    std::lock_guard<std::mutex> lk(h.mu);
+    return h.host_free;
 }
 
 void jc2_mouse_set_return_point(float u, float v) {
@@ -1405,8 +1431,73 @@ bool jc2_mouse_wants_pointer() {
     return services::g_jc2_listed.load() && services::g_jc2_request.load();
 }
 
+bool jc2_mouse_requested() {
+    return jc2_mouse_mode() != Jc2MouseMode::Off && services::g_jc2_listed.load() && services::g_jc2_request.load();
+}
+
 bool jc2_mouse_active() {
     return jc2_mouse_mode() != Jc2MouseMode::Off && services::g_jc2_listed.load() && services::jc2_feed_live();
+}
+
+void jc2_mouse_hold_motion(bool hold) { services::g_jc2_hold.store(hold, std::memory_order_relaxed); }
+void jc2_mouse_defer_clicks(bool defer) {
+    services::g_jc2_defer.store(defer, std::memory_order_relaxed);
+    services::g_jc2_defer_gen.fetch_add(1, std::memory_order_release);
+}
+uint64_t jc2_mouse_defer_generation() { return services::g_jc2_defer_gen.load(std::memory_order_acquire); }
+void jc2_mouse_cancel_clicks() { services::g_jc2_cancel.store(true, std::memory_order_relaxed); }
+bool jc2_mouse_take_click_cancel() { return services::g_jc2_cancel.exchange(false, std::memory_order_relaxed); }
+void jc2_mouse_lift(uint32_t ms) { services::g_jc2_lift_until.store(services::now_ns() + uint64_t{ms} * 1000000ull, std::memory_order_relaxed); }
+void jc2_mouse_hold_buttons(uint32_t mask) { services::g_jc2_hold_buttons.store(mask, std::memory_order_relaxed); }
+uint32_t jc2_mouse_held_buttons() { return services::g_jc2_hold_buttons.load(std::memory_order_relaxed); }
+bool jc2_mouse_clicks_deferred() { return services::g_jc2_defer.load(std::memory_order_relaxed); }
+
+void jc2_mouse_take_look(float* dx, float* dy) {
+    services::Jc2Feed& f = services::feed();
+    std::lock_guard<std::mutex> lk(f.mu);
+    *dx = f.look_dx;
+    *dy = f.look_dy;
+    f.look_dx = f.look_dy = 0;
+}
+
+uint32_t jc2_mouse_take_presses() {
+    services::Jc2Feed& f = services::feed();
+    std::lock_guard<std::mutex> lk(f.mu);
+    const uint32_t p = f.layer_presses;
+    f.layer_presses = 0;
+    return p;
+}
+
+namespace {
+std::atomic<float> g_layer_rx{0}, g_layer_ry{0};
+}
+void jc2_mouse_layer_stick(float x, float y) {
+    g_layer_rx.store(std::clamp(x, -1.0f, 1.0f), std::memory_order_relaxed);
+    g_layer_ry.store(std::clamp(y, -1.0f, 1.0f), std::memory_order_relaxed);
+}
+void jc2_mouse_layer_stick_get(float* x, float* y) {
+    *x = g_layer_rx.load(std::memory_order_relaxed);
+    *y = g_layer_ry.load(std::memory_order_relaxed);
+}
+namespace {
+std::atomic<uint64_t> g_layer_buttons{0};
+}
+void jc2_mouse_layer_buttons(uint64_t buttons) { g_layer_buttons.store(buttons, std::memory_order_relaxed); }
+uint64_t jc2_mouse_layer_buttons_get() { return g_layer_buttons.load(std::memory_order_relaxed); }
+
+float jc2_mouse_take_wheel() {
+    services::Jc2Feed& f = services::feed();
+    std::lock_guard<std::mutex> lk(f.mu);
+    const float w = f.layer_wheel;
+    f.layer_wheel = 0;
+    return w;
+}
+
+void jc2_mouse_inject(float dx, float dy) {
+    services::Jc2Feed& f = services::feed();
+    std::lock_guard<std::mutex> lk(f.mu);
+    f.dx += dx;
+    f.dy += dy;
 }
 
 }  // namespace nxrt::hid

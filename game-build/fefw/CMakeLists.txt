@@ -59,17 +59,29 @@ set(FEFW_RUNTIME_DIR "${FEFW_ROOT}/runtime" CACHE PATH "runtime source tree comp
 set(NXRT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NXRT_GAMES "fefw" CACHE STRING "" FORCE)            # runtime/games/fefw only
 set(NXRT_RECOMP_INCLUDE "${FEFW_ROOT}/recomp/include" CACHE PATH "")
-# The ASTC transcoder: the ISPC build of tools/textures when it exists, else built from its sources (cmake/gfx.cmake). Only without
-# either is the runtime built with its stand-in. An OFF that an earlier configure cached for want of the ISPC build is dropped once.
+# The ASTC transcoder: the ISPC build of tools/textures when it exists, else built from its sources (cmake/gfx.cmake). It is required:
+# without it the first-use stand-ins of ASTC textures cannot be made and most textures draw black, which a build in a fresh worktree
+# (no tools/textures/third_party, which is not in git) used to get silently.
+# An OFF that an earlier configure cached by itself (for want of the ISPC build, or of the sources) is dropped once; only an OFF given on
+# the command line (-DNXRT_ASTC2BC7=OFF) still builds without it (when FEFW_RT_DLL=OFF), with a warning, for diagnosis, and for that
+# configure only (see below). A transcoder or tools tree outside this checkout (NXRT_A2B_DIR, NXRT_TOOLS_DIR) is left to cmake/gfx.cmake.
 if(DEFINED CACHE{NXRT_ASTC2BC7})
     get_property(_fefw_a2b_doc CACHE NXRT_ASTC2BC7 PROPERTY HELPSTRING)
-    if(_fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures")
+    if(_fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures" OR
+       _fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures (OFF: no ISPC build and no sources)" OR
+       _fefw_a2b_doc STREQUAL "NXRT_ASTC2BC7=OFF for one configure only")
         unset(NXRT_ASTC2BC7 CACHE)
     endif()
 endif()
-if(NOT DEFINED NXRT_ASTC2BC7 AND NOT EXISTS "${FEFW_ROOT}/tools/textures/build/release/astc2bc7.lib" AND
-   NOT EXISTS "${FEFW_ROOT}/tools/textures/third_party/astc-encoder/Source/astcenc.h")
-    set(NXRT_ASTC2BC7 OFF CACHE BOOL "Link the ASTC -> BC7 transcoder of tools/textures (OFF: no ISPC build and no sources)")
+if(DEFINED NXRT_ASTC2BC7 AND NOT NXRT_ASTC2BC7)
+    message(WARNING "NXRT_ASTC2BC7=OFF: built without the ASTC transcoder, most textures draw black. For diagnosis only; never measure or "
+                    "ship such a build.")
+elseif(NOT DEFINED NXRT_A2B_DIR AND NOT DEFINED NXRT_TOOLS_DIR AND
+       NOT EXISTS "${FEFW_ROOT}/tools/textures/build/release/astc2bc7.lib" AND
+       NOT EXISTS "${FEFW_ROOT}/tools/textures/third_party/astc-encoder/Source/astcenc.h")
+    message(FATAL_ERROR "The ASTC transcoder is missing (no ISPC build in tools/textures/build/release and no sources in "
+                        "tools/textures/third_party): without it most textures draw black. Run tools/textures/scripts/fetch_third_party.ps1 "
+                        "in this checkout (a new worktree needs it too), then configure again.")
 endif()
 # Release package (FEFW_RT_DLL=ON): no game code in anything built here. The runtime and the boot code become fefw_rt.dll (+ its import
 # library fefw_rt.lib); fefw.exe is linked on the player's PC from the libraries lifted out of their own dump and src/fefw_stub.cpp
@@ -97,6 +109,10 @@ if(FEFW_RT_DLL)
     endif()
 endif()
 add_subdirectory("${FEFW_RUNTIME_DIR}" runtime)
+# an explicit OFF (above) holds for this configure only: the next one without -DNXRT_ASTC2BC7=OFF drops it and checks again
+if(DEFINED CACHE{NXRT_ASTC2BC7} AND NOT NXRT_ASTC2BC7)
+    set_property(CACHE NXRT_ASTC2BC7 PROPERTY HELPSTRING "NXRT_ASTC2BC7=OFF for one configure only")
+endif()
 
 if(FEFW_RT_DLL AND NOT NXRT_ASTC2BC7)
     message(FATAL_ERROR "FEFW_RT_DLL=ON needs the ASTC transcoder (NXRT_ASTC2BC7=ON): without it desktop GPUs render most textures black")

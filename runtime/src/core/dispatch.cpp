@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <atomic>
+#include <cstdio>
 #include "nxrt/tl_counts.h"
 #include <cstring>
 #include <memory>
@@ -323,9 +324,15 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 // ---- dispatch ---------------------------------------------------------------------------------------------------------
 
 void trap(const char* what, uint64_t addr) {
-    NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
+    const char* safe = what ? what : "(null)";
+    char msg_buf[512];
+    std::snprintf(msg_buf, sizeof msg_buf, "%s", safe);
+    NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", msg_buf, static_cast<unsigned long long>(addr));
     log_flush();
-    RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    // Pass the bounded stack message buffer + guest address so crash.cpp includes them directly in fefw_crash.txt
+    // even when a truncated log snippet cuts off the pre-crash GUEST TRAP line.
+    const ULONG_PTR args[2] = {reinterpret_cast<ULONG_PTR>(msg_buf), static_cast<ULONG_PTR>(addr)};
+    RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 2, args);
     TerminateProcess(GetCurrentProcess(), 2);
     for (;;) {}
 }

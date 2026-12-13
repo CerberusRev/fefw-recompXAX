@@ -13,4 +13,9 @@ void log_snapshot(const char* when);
 // The XInput slots the system reports a controller in (bit n: slot n); -1 without XInput.
 int xinput_slots();
 
+// Whether another program has a Switch 2 controller's second USB interface (MI_01, Windows' WinUSB driver) open. SDL starts the pad
+// through it, and WinUSB lets one program at a time have it: this opens it once and closes it at once. product: the pad's USB product
+// id (vendor 057E). False when the interface is not there or opens.
+bool switch2_in_use(unsigned product);
+
 }  // namespace nxrt::platform::pad_diag

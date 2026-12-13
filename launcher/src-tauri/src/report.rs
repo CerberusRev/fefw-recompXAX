@@ -188,10 +188,13 @@ fn is_enabled_on_disk(config_dir: &Path) -> bool {
 }
 
 /// How a finished run ended: `Known(code)` when the launcher spawned and waited for the process (`None` = ended by signal),
-/// or `Unknown` when Steam (e.g. SteamOS Game Mode) launched `fefw.exe` directly so no exit status was observed.
+/// `Stopped(code)` when the player stopped the game from the launcher (so a non-zero or signal exit is expected and does not
+/// trigger an `exit_code` report), or `Unknown` when Steam (e.g. SteamOS Game Mode) launched `fefw.exe` directly so no exit
+/// status was observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exit {
     Known(Option<i32>),
+    Stopped(Option<i32>),
     Unknown,
 }
 
@@ -260,8 +263,16 @@ impl UploadGuard {
 
 /// Inspects a finished run launched by the launcher and, if opted in, snapshots any due anonymous daily/per-update
 /// check-in plus any detected crash/performance report (saving `fefw_last_report.json` when a report is prepared).
-pub fn prepare_exit(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[ReportFile], crash_cause: Option<&str>) -> PreparedExit {
-    prepare_exit_at(opts, game_dir, Exit::Known(code), files, crash_cause, now_unix_s())
+pub fn prepare_exit(
+    opts: &Options,
+    game_dir: &Path,
+    code: Option<i32>,
+    stopped: bool,
+    files: &[ReportFile],
+    crash_cause: Option<&str>,
+) -> PreparedExit {
+    let exit = if stopped { Exit::Stopped(code) } else { Exit::Known(code) };
+    prepare_exit_at(opts, game_dir, exit, files, crash_cause, now_unix_s())
 }
 
 /// Same as `prepare_exit`, for a run started outside the launcher (such as a Steam shortcut in Game Mode) whose exit code is unknown.
@@ -365,7 +376,7 @@ fn prepare_report(
     let trigger = detect_trigger(exit, files, metrics)?;
 
     let code = match exit {
-        Exit::Known(c) => c,
+        Exit::Known(c) | Exit::Stopped(c) => c,
         Exit::Unknown => None,
     };
     let no_run_log = !has_fresh_log(files, log_raw);
@@ -1121,6 +1132,7 @@ fn safe_ini_settings(ini: &Ini) -> BTreeMap<String, String> {
     const ALLOW: &[(&str, &str)] = &[
         ("fefw", "output"),
         ("fefw", "ultrawide"),
+        ("fefw", "ultrawide_hud"),
         ("fefw", "fps60"),
         ("fefw", "fps120"),
         ("fefw", "smooth_step"),
@@ -1610,6 +1622,41 @@ mod tests {
         assert_eq!(saved["gpu"], "AMD Custom GPU 0405");
         assert_eq!(saved["crash_cause"], "GPU device lost");
         assert_eq!(saved["log"], "");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stopped_run_skips_exit_code_report_but_keeps_freeze_and_ping() {
+        let root = std::env::temp_dir().join(format!("fefw_report_stopped_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("cfg");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": true}"#).unwrap();
+        fs::write(game_dir.join("fefw.log"), log_of(300, 60.0, 55.0, "")).unwrap();
+
+        let opts =
+            Options { config_dir: Some(cfg_dir.clone()), dump_dir: String::new(), launcher_dir: root.clone(), launcher_version: "0.6.1".into() };
+        let fresh_log = [ReportFile { name: "fefw.log".into(), fresh: true }];
+
+        // Stopped by user with signal (None) or non-zero exit code: no exit_code crash report, ping still prepares.
+        let sig_stop = prepare_exit(&opts, &game_dir, None, true, &fresh_log, None);
+        assert!(sig_stop.report.is_none());
+        assert!(sig_stop.ping.is_some());
+        let nonzero_stop = prepare_exit(&opts, &game_dir, Some(1), true, &fresh_log, None);
+        assert!(nonzero_stop.report.is_none());
+
+        // Same exit code WITHOUT user stop still triggers exit_code.
+        let unrequested = prepare_exit(&opts, &game_dir, Some(1), false, &fresh_log, None);
+        assert_eq!(unrequested.report.expect("unrequested non-zero should report").trigger(), "exit_code");
+
+        // Stopped by user AFTER a freeze file was written: freeze report still prepares with the observed exit code.
+        fs::write(game_dir.join("fefw_freeze.txt"), "FREEZE WATCHDOG\n").unwrap();
+        let freeze_files = [ReportFile { name: "fefw_freeze.txt".into(), fresh: true }, ReportFile { name: "fefw.log".into(), fresh: true }];
+        let freeze_stop = prepare_exit(&opts, &game_dir, Some(1), true, &freeze_files, None);
+        assert_eq!(freeze_stop.report.expect("fresh freeze should still report").trigger(), "freeze");
 
         let _ = fs::remove_dir_all(&root);
     }

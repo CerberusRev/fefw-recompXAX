@@ -57,7 +57,9 @@ export function dumpText(s) {
 export function statusText(s) {
   const m = (s && s.message) || '';
   if (m === 'Starting fefw.exe...') return t('play.starting');
+  if (m === 'Stopping fefw.exe...') return t('play.stoppingMsg');
   if (m === 'fefw.exe exited normally.') return t('play.exitedOk');
+  if (m === 'fefw.exe was stopped from the launcher.') return t('play.stoppedByLauncher');
   if (m === 'fefw.exe was ended by the system.') return t('play.killedBySystem');
   if (m === 'The game stopped: it ran out of memory. Close other programs and try again; on Windows, keep the page file on (system managed).') return t('play.outOfMemory');
   let x = /^fefw\.exe started \(process (\d+)\)$/.exec(m);

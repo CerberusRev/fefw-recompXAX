@@ -34,6 +34,7 @@
 #include "fefw_game.h"
 #include "nxrt/config.h"
 #include "nxrt/input.h"
+#include "nxrt/jc2_mouse.h"
 #include "nxrt/log.h"
 #include "nxrt/services.h"
 #include "nxrt/tex_patch.h"
@@ -56,7 +57,9 @@ struct Target {
     uint32_t code;
     play::Btn btn;        // the button of a single-button glyph; None for a pair
     uint8_t dots = 0;     // dot clusters: the Switch positions filled (A right, B bottom, X top, Y left); 0 = a button glyph
+    uint8_t mouse = 0;    // the combat forecast's right stick prompts: kStickLR (change the choice), kStickUD (weapon / art row); 0 = not one
 };
+enum : uint8_t { kStickLR = 1, kStickUD = 2, kMouseMove = 3, kMousePin = 4 };
 constexpr Target kTargets[] = {
     {0xE0E0, play::Btn::A}, {0xE0E1, play::Btn::B}, {0xE0E2, play::Btn::X}, {0xE0E3, play::Btn::Y}, {0xE0E4, play::Btn::L},
     {0xE0E5, play::Btn::R}, {0xE0E6, play::Btn::ZL}, {0xE0E7, play::Btn::ZR}, {0xE0EF, play::Btn::Plus}, {0xE0F0, play::Btn::Minus},
@@ -64,6 +67,18 @@ constexpr Target kTargets[] = {
     {0xE0AB, play::Btn::A, kRight}, {0xE0AC, play::Btn::B, kBottom}, {0xE0AD, play::Btn::X, kTop}, {0xE0AE, play::Btn::Y, kLeft},
     {0xE0CA, play::Btn::None, kRight | kBottom}, {0xE0CB, play::Btn::None, kLeft | kRight}, {0xE0CC, play::Btn::None, kTop | kRight},
     {0xE0CD, play::Btn::None, kBottom | kLeft}, {0xE0CE, play::Btn::None, kTop | kBottom}, {0xE0CF, play::Btn::None, kTop | kLeft},
+    // the right stick left / right and up / down (System.msbt MID_Sys_EXFont_StickR_LR / _UD), and the same on the Joy-Con 2 held as a
+    // mouse (MouseR_LR / _UD, and the outlined Mouse_LR / _UD); and the plain right stick (StickR), which the forecast card puts beside its
+    // own gold arrows on either side of the weapon or combat art picked ("<< R Longbow R >>"): while the combat forecast is up and the mouse is in use they show the mouse's side buttons and its wheel,
+    // which do the same there (fefw_menumouse.cpp: the wheel picks the weapon or combat art row, Back / Forward change it). A font size without one of them just skips it.
+    {0xE102, play::Btn::None, 0, kStickLR}, {0xE10A, play::Btn::None, 0, kStickLR}, {0xE119, play::Btn::None, 0, kStickLR}, {0xE11E, play::Btn::None, 0, kStickLR},
+    {0xE109, play::Btn::None, 0, kStickUD}, {0xE118, play::Btn::None, 0, kStickUD}, {0xE11D, play::Btn::None, 0, kStickUD},
+    // the plain Joy-Con 2 mouse (MID_Sys_EXFont_Mouse): on a dungeon's fight screen the keys beside the acting character's portrait
+    // (Common_ArrowL / _R, an arrow and this glyph: slide the mouse that way); there it shows the side buttons, which switch the character
+    {0xE117, play::Btn::None, 0, kMouseMove},
+    // the left stick click (MID_Sys_EXFont_StickLPush): on the world map the Pin prompt, which a middle click does while the world map's
+    // cursor follows the pointer (fefw_mapmouse.cpp, [fefw] map_middle_pin); there it shows the mouse with its wheel filled in
+    {0xE104, play::Btn::None, 0, kMousePin},
 };
 constexpr int kTargetCount = static_cast<int>(sizeof kTargets / sizeof kTargets[0]);
 constexpr int kSingleDots = 10;   // index of E0AB; E0AB..E0AE are kTargets[10..13], one filled dot each (right, bottom, top, left)
@@ -383,7 +398,7 @@ bool load_font(Font& f) {
         m = next;
     }
     for (const Target& tg : kTargets)
-        if (!f.cmap.count(tg.code)) { NXLOG_W(kTag, "%s: no glyph U+%04X", f.file, tg.code); return false; }
+        if (!tg.mouse && !f.cmap.count(tg.code)) { NXLOG_W(kTag, "%s: no glyph U+%04X", f.file, tg.code); return false; }
     NXLOG_I(kTag, "%s: %ux%u x%u BC4 sheet, cells %ux%u (%u x %u), %zu codes", f.file, f.sw, f.sh, f.layers, f.cw, f.ch, f.cols, f.rows,
             f.cmap.size());
     f.loaded = true;
@@ -493,6 +508,64 @@ Img copy_centred(const Img& src, const Box& target) {
     return o;
 }
 
+// A mouse seen from above, drawn over the footprint `ob`: the body outlined, the line between its buttons and the wheel. `wheel`: the wheel
+// filled in larger, with an up and a down chevron beside the mouse (wheel up / down); else the two side buttons (Back, Forward) filled in on
+// its left edge (`side`: 0 both, 1 only Back, the one nearer the wrist, 2 only Forward; the other one then outlined). Drawn here from
+// simple shapes, like the rest.
+Img mouse_icon(int w, int h, const Box& ob, bool wheel, int side = 0) {
+    const float H = std::min(0.94f * ob.h(), ob.w() / 1.05f);   // body height
+    const float W = 0.64f * H, t = std::max(1.2f, 0.085f * H);   // body width, outline thickness
+    // the body sits right of centre, leaving room on its left for the side buttons or the chevrons
+    const float bx = ob.cx() + 0.2f * H, by = ob.cy();
+    const float top = by - 0.5f * H, split = top + 0.42f * H;
+    auto sd_round_box = [](float x, float y, float hx, float hy, float r) {
+        const float qx = std::fabs(x) - (hx - r), qy = std::fabs(y) - (hy - r);
+        return std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - r;
+    };
+    std::vector<Seg> lines = {{bx, top, bx, split}, {bx - 0.5f * W, split, bx + 0.5f * W, split}};   // the button split, the button edge
+    const float wy0 = top + 0.11f * H, wy1 = top + (wheel ? 0.34f : 0.3f) * H, ww = wheel ? 0.13f * W : 0.075f * W;   // the wheel
+    if (wheel) {   // chevrons left of the body: up near its top, down near its bottom
+        const float x = bx - 0.5f * W - 0.3f * H, c = 0.13f * H;
+        for (const float yc : {by - 0.24f * H, by + 0.24f * H}) {
+            const float d = yc < by ? -0.5f * c : 0.5f * c;   // the tip's side
+            lines.push_back({x - c, yc - d, x, yc + d});
+            lines.push_back({x, yc + d, x + c, yc - d});
+        }
+    }
+    Img o{w, h, std::vector<uint8_t>(static_cast<size_t>(w) * h, 0)};
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int n = 0;
+            for (int sy = 0; sy < 4; ++sy)
+                for (int sx = 0; sx < 4; ++sx) {
+                    const float px = x + (sx + 0.5f) / 4.f, py = y + (sy + 0.5f) / 4.f;
+                    const float body = sd_round_box(px - bx, py - by, 0.5f * W, 0.5f * H, 0.46f * W);
+                    bool in = body <= 0 && body >= -t;   // the outline
+                    if (!in && body < 0)
+                        for (const Seg& sg : lines)
+                            if (seg_dist(px, py, sg) <= 0.5f * t) { in = true; break; }
+                    if (!in && wheel)
+                        for (size_t i = 2; i < lines.size(); ++i)
+                            if (seg_dist(px, py, lines[i]) <= 0.5f * t) { in = true; break; }
+                    // the wheel, a filled capsule (cleared around it inside the body so it stands apart from the split line)
+                    const float wd = seg_dist(px, py, {bx, wy0 + ww, bx, wy1 - ww}) - ww;
+                    if (wd <= 0) in = true;
+                    else if (wd <= 0.6f * t && body < -t) in = false;
+                    if (!wheel) {   // the side buttons: two pills straddling the left edge
+                        for (int b = 0; b < 2; ++b) {   // b 0: Forward (nearer the front), 1: Back
+                            const float yc = b == 0 ? by + 0.04f * H : by + 0.26f * H;
+                            const float sd = sd_round_box(px - (bx - 0.5f * W), py - yc, 0.15f * W, 0.08f * H, 0.07f * H);
+                            const bool filled = side == 0 || (side == 1 && b == 1) || (side == 2 && b == 0);
+                            if (filled ? sd <= 0 : std::fabs(sd + 0.35f * t) <= 0.35f * t) in = true;
+                        }
+                    }
+                    if (in) ++n;
+                }
+            o.a[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(n * 255 / 16);
+        }
+    return o;
+}
+
 // The icon `name` ("ps/cross", "xbox/lb", "kbm/e", ...) in the cell of target `k`. False: no icon for it (the game's glyph stays).
 bool make_icon(const Font& f, int k, const std::string& name, Img* out) {
     const Img& orig = f.tcell[k].img;
@@ -526,6 +599,10 @@ bool make_icon(const Font& f, int k, const std::string& name, Img* out) {
                 o.a[static_cast<size_t>(y) * o.w + x] = static_cast<uint8_t>(255.f * std::max(edge, arm ? fill : 0.f) + 0.5f);
             }
         *out = o;
+        return true;
+    }
+    if (kind == "mouse") {   // "mouse/sides", "mouse/back", "mouse/forward", "mouse/wheel": a mouse with side buttons or its wheel filled in
+        *out = mouse_icon(orig.w, orig.h, ob, what == "wheel", what == "back" ? 1 : what == "forward" ? 2 : 0);
         return true;
     }
     if (kind == "dots") {   // a dot cluster from the game's four single-dot glyphs: each quarter from one whose dot there is filled or not
@@ -677,7 +754,10 @@ void dump_pgm(const std::string& dir, const std::string& name, const Img& im) {
 bool read_originals(Font& f, uint32_t id) {
     for (int k = 0; k < kTargetCount; ++k) {
         Font::Cell& c = f.tcell[k];
-        if (!cell_of(f, kTargets[k].code, &c.layer, &c.x, &c.yu)) return false;
+        if (!cell_of(f, kTargets[k].code, &c.layer, &c.x, &c.yu)) {
+            if (kTargets[k].mouse) { c = Font::Cell{}; continue; }   // bw 0: show() leaves it alone
+            return false;
+        }
         const Covering cv = covering(f, c.x, c.yu);
         c.bx = cv.bx; c.by = cv.by; c.bw = cv.bw; c.bh = cv.bh;
         if (!gfx::texture_read_blocks(id, c.layer, c.bx, c.by, c.bw, c.bh, &c.blocks)) return false;
@@ -698,6 +778,7 @@ bool read_originals(Font& f, uint32_t id) {
 // Shows `name` in target k of one texture ("" = the game's glyph). False when the texture is gone.
 bool show(Font& f, uint32_t id, int k, const std::string& name) {
     const Font::Cell& c = f.tcell[k];
+    if (!c.bw) return true;   // a glyph this font size does not have
     if (name.empty()) return gfx::texture_write_blocks(id, c.layer, c.bx, c.by, c.bw, c.bh, c.blocks.data(), c.blocks.size());
     Img icon;
     if (!make_icon(f, k, name, &icon)) return gfx::texture_write_blocks(id, c.layer, c.bx, c.by, c.bw, c.bh, c.blocks.data(), c.blocks.size());
@@ -748,6 +829,7 @@ uint8_t pad_position(const std::string& n) {
 // the pad buttons that do the Switch buttons the game's glyph points at (with the label layout, Switch A is the bottom button).
 std::string icon_for(const play::Settings& set, play::PromptStyle style, const Target& t) {
     using play::PromptStyle;
+    if (t.mouse) return {};   // prompts_frame: the mouse's buttons while the combat forecast is up
     if (style == PromptStyle::Xbox || style == PromptStyle::PlayStation) {
         if (!t.dots) return play::pad_button_name(style, set.pad, set.pad.label_abxy, t.btn);
         constexpr std::pair<uint8_t, play::Btn> kSwitchPos[] = {{kRight, play::Btn::A}, {kBottom, play::Btn::B}, {kTop, play::Btn::X}, {kLeft, play::Btn::Y}};
@@ -817,6 +899,27 @@ void prompts_frame() {
         s.last_style = style;
     }
     for (int k = 0; k < kTargetCount; ++k) s.want[k] = icon_for(set, style, kTargets[k]);
+    // the combat forecast or a dungeon's fight screen with the mouse in use: their stick prompts show the side buttons (left / right) and
+    // the wheel (up / down), which do the same there (fefw_menumouse.cpp)
+    if ((menumouse_forecast() || menumouse_dungeon()) && hid::jc2_mouse_engaged())
+        for (int k = 0; k < kTargetCount; ++k)
+            if (kTargets[k].mouse == kStickLR || kTargets[k].mouse == kStickUD) s.want[k] = kTargets[k].mouse == kStickLR ? "mouse/sides" : "mouse/wheel";
+    // the Adventurer's Journal: Back / Forward turn its tabs (the right stick left / right)
+    if (menumouse_journal() && hid::jc2_mouse_engaged())
+        for (int k = 0; k < kTargetCount; ++k)
+            if (kTargets[k].mouse == kStickLR) s.want[k] = "mouse/sides";
+    // a dungeon's fight screen: the keys on the arrows either side of the acting character's portrait (Common_ArrowL / _R, their T_Key)
+    // are L and R, which switch the character; Back and Forward do that with the mouse
+    if (menumouse_dungeon() && hid::jc2_mouse_engaged())
+        for (int k = 0; k < kTargetCount; ++k) {
+            if (kTargets[k].mouse == kMouseMove) s.want[k] = "mouse/sides";
+            if (kTargets[k].code == 0xE0E4) s.want[k] = "mouse/back";
+            if (kTargets[k].code == 0xE0E5) s.want[k] = "mouse/forward";
+        }
+    // the world map with its cursor following the pointer: the Pin prompt's left stick click is the middle click (the wheel) there
+    if (mapmouse_pin())
+        for (int k = 0; k < kTargetCount; ++k)
+            if (kTargets[k].mouse == kMousePin) s.want[k] = "mouse/wheel";
     const bool pad_style = style == play::PromptStyle::Xbox || style == play::PromptStyle::PlayStation;
     // The tutorial pager draws the game's single left and right position glyphs (Y and A on a Switch); with a pad, the glyphs of the font sizes it
     // uses show a D-pad left / right instead of the face buttons that do the same (the D-pad turns the page as well). The same glyphs in other
@@ -837,7 +940,7 @@ void prompts_frame() {
                 const std::string want = want_for(f, k);
                 if (l.shown[k] == want) continue;
                 if (!show(f, l.id, k, want)) { gone = true; break; }
-                if (s.writes++ < 60)
+                if (s.writes++ < 60 || kTargets[k].mouse)
                     NXLOG_I(kTag, "%s #%u: U+%04X -> %s", f.file, l.id, kTargets[k].code, want.empty() ? "game" : want.c_str());
                 if (!s.dump_dir.empty() && !want.empty()) {
                     Img icon;

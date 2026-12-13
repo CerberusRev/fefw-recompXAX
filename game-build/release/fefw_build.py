@@ -490,28 +490,57 @@ def parse_pchtxt(text, where, build_id):
     return out
 
 
+SWITCH_NSO_RE = re.compile(r'^(main|sdk|rtld|subsdk\d+)$')
+
+
+def is_switch_nso(path, filename):
+    """Whether a file in a mod's exefs/ is a Switch executable (named main/sdk/rtld/subsdk* or starting with NSO0)."""
+    if SWITCH_NSO_RE.match(filename.lower()):
+        return True
+    try:
+        with open(path, 'rb') as fp:
+            return fp.read(4) == b'NSO0'
+    except OSError:
+        return False
+
+
 def collect_exefs_patches(game, build_id):
     """The exefs patches of the installed mods for main: [(mod name, file, [(memory offset, bytes)])], in the order they apply.
-    IPS files count when their name is main's build ID; pchtxt files when their @nsobid is."""
+    IPS files count when their name is main's build ID; pchtxt files when their @nsobid is. Switch NSO binaries in a mod's exefs/
+    are rejected unless they sit beside a PC recomp DLL with no main patch (dual-format mod)."""
     found = []
     for name, d in find_mod_dirs(os.path.join(game, 'mods')):
         ex = os.path.join(d, 'exefs')
         if not os.path.isdir(ex):
             continue
+        has_dll = False
+        nso_files = []
+        mod_patches = []
         for f in sorted(os.listdir(ex), key=str.lower):
             p = os.path.join(ex, f)
+            if not os.path.isfile(p):
+                continue
             stem, ext = os.path.splitext(f)
             ext = ext.lower()
             where = '%s/exefs/%s' % (name, f)
+            if ext == '.dll':
+                has_dll = True
+                continue
             if ext == '.ips':
                 if not bid_matches(stem, build_id):
                     continue             # another module or another version
-                recs = parse_ips(open(p, 'rb').read(), where)
+                with open(p, 'rb') as fp:
+                    recs = parse_ips(fp.read(), where)
             elif ext == '.pchtxt':
-                recs = parse_pchtxt(open(p, encoding='utf-8-sig', errors='replace').read(), where, build_id)
+                with open(p, encoding='utf-8-sig', errors='replace') as fp:
+                    recs = parse_pchtxt(fp.read(), where, build_id)
                 if recs is None:
                     continue
+            elif ext == '.sites':
+                continue
             else:
+                if is_switch_nso(p, f):
+                    nso_files.append(f)
                 continue
             mem = []
             for off, b in recs:
@@ -520,7 +549,19 @@ def collect_exefs_patches(game, build_id):
                 if b:
                     mem.append((off - NSO_HEADER, b))
             if mem:
-                found.append((name, where, mem))
+                mod_patches.append((name, where, mem))
+        if nso_files and (mod_patches or not has_dll):
+            listed = ', '.join('exefs/' + f for f in nso_files)
+            noun = 'Switch executable' if len(nso_files) == 1 else 'Switch executables'
+            if mod_patches:
+                raise Fail('%s ships %s %s alongside a patch for main (%s). This port does not load replacement or '
+                           'extra Switch executables from mods, so applying the patch would crash the game. Remove or '
+                           'switch off this mod (prefix its folder name with "_") or use a PC recomp version, then run '
+                           'Set up again.' % (name, noun, listed, ', '.join(w for _, w, _ in mod_patches)))
+            raise Fail('%s ships %s %s, which is for emulators/consoles and is not loaded by this port. Remove or '
+                       'switch off this mod (prefix its folder name with "_") or use a PC recomp version, then run '
+                       'Set up again.' % (name, noun, listed))
+        found.extend(mod_patches)
     return found
 
 
@@ -573,6 +614,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=()):
     # Two patch files may not write the same gap bytes: mods put their own code there, and "the later mod wins" would leave the
     # earlier mod's hooks jumping into the later one's code.
     gaps = [(segs[i][1] + segs[i][2], segs[i + 1][1]) for i in (0, 1)]    # as the dump has them, before widening
+    orig_text_lo, orig_text_hi = segs[0][1], segs[0][1] + segs[0][2]
     widen = [False, False]
     for where, mem in ((w, m) for _, w, m in patches):
         for off, b in mem:
@@ -603,6 +645,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=()):
                  % ' and after '.join(n for n, w in zip(('text', 'rodata'), widen) if w))
     touched = set(range(3)) if any(widen) else set()
     owner = {}
+    patched_code_words = set()
     for name, where, mem in patches:
         for off, b in mem:
             if not (segs[0][1] <= off and off + len(b) <= segs[2][1] + segs[2][2]):
@@ -621,12 +664,41 @@ def apply_exefs_patches(main_path, patches, mod_sites=()):
                 progress('verify', 0, 1, 'Note: %s overwrites bytes %s patched at 0x%x (the later mod wins)' % (where, clash, off))
             for a in range(off, off + len(b)):
                 owner[a] = where
+            lo_c, hi_c = max(off, orig_text_lo), min(off + len(b), orig_text_hi)
+            if lo_c < hi_c:
+                for a in range(lo_c & ~3, hi_c, 4):
+                    patched_code_words.add(a)
             # write piece by piece: a record may run across a segment boundary (the segments are contiguous in memory here)
             for i, (fo, mo, sz) in enumerate(segs):
                 lo, hi = max(off, mo), min(off + len(b), mo + sz)
                 if lo < hi:
                     data[fo + lo - mo:fo + hi - mo] = b[lo - off:hi - off]
                     touched.add(i)
+    # Reject patched b/bl instructions in main's original code whose target falls outside main's (possibly widened) text:
+    # modules live at separate bases in this port, so a Switch emulator mod's direct branch into sdk/subsdk* would lift to
+    # an invalid call_indirect and trap at runtime (issue #345). Only original text is scanned so data/strings placed in the
+    # text alignment gap cannot false-positive.
+    text_fo, text_lo, text_sz = segs[0]
+    text_hi = text_lo + text_sz
+    for a in sorted(patched_code_words):
+        if a + 4 > text_hi:
+            continue
+        w = int.from_bytes(data[text_fo + a - text_lo:text_fo + a - text_lo + 4], 'little')
+        op = w & 0xFC000000
+        if op in (0x14000000, 0x94000000):     # AArch64 b / bl (imm26 * 4)
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            target = a + (imm << 2)
+            if not (text_lo <= target < text_hi):
+                where = next((owner[k] for k in (a + 3, a, a + 1, a + 2) if k in owner), 'an exefs patch')
+                kind = 'bl' if op == 0x94000000 else 'b'
+                tgt_s = ('main+0x%x' % target) if target >= 0 else ('-0x%x' % -target)
+                raise Fail('%s patches main+0x%x with "%s %s", which branches outside main\'s code '
+                           '(0x%x..0x%x). This usually means an emulator-only mod branching into a modified '
+                           'sdk/subsdk module, which this port cannot run. Remove or switch off this mod '
+                           '(prefix its folder name with "_") or use a PC recomp version, then run Set up again.'
+                           % (where, a, kind, tgt_s, text_lo, text_hi))
     for i in touched:
         fo, _, sz = segs[i]
         data[0xA0 + 0x20 * i:0xC0 + 0x20 * i] = hashlib.sha256(data[fo:fo + sz]).digest()

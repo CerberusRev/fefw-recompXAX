@@ -170,6 +170,39 @@ NXTEST(untranslated_instruction_names_the_code) {
     CHECK_MSG(has(g_report, "HOST EXCEPTION 0xE0000002 (UNTRANSLATED INSTRUCTION)"), "untranslated header missing");
 }
 
+NXTEST(trap_and_unimpl_parameters_appear_in_report) {
+    ensure_symbols();
+    CONTEXT context{};
+
+    // Guest trap with message and target address.
+    const char* trap_msg = "indirect call to an address that is not a known function";
+    EXCEPTION_RECORD trec{};
+    trec.ExceptionCode = 0xE0000001u;
+    trec.NumberParameters = 2;
+    trec.ExceptionInformation[0] = reinterpret_cast<ULONG_PTR>(trap_msg);
+    trec.ExceptionInformation[1] = 0x7107409828ULL;
+    EXCEPTION_POINTERS tep{&trec, &context};
+    const std::string trep = nxrt::crash_build_report(&tep);
+    CHECK_MSG(has(trep, "  trap: indirect call to an address that is not a known function (0x7107409828)"), trep);
+
+    // Guest trap with an unreadable message pointer still reports the address without faulting.
+    trec.ExceptionInformation[0] = 0x1000ULL;
+    const std::string trep_bad = nxrt::crash_build_report(&tep);
+    CHECK_MSG(has(trep_bad, "  trap address: 0x7107409828"), trep_bad);
+
+    // Untranslated instruction with pc, encoding, and description.
+    const char* unimpl_msg = "unhandled sysop";
+    EXCEPTION_RECORD urec{};
+    urec.ExceptionCode = 0xE0000002u;
+    urec.NumberParameters = 3;
+    urec.ExceptionInformation[0] = 0x7100001234ULL;
+    urec.ExceptionInformation[1] = 0xD503201Fu;
+    urec.ExceptionInformation[2] = reinterpret_cast<ULONG_PTR>(unimpl_msg);
+    EXCEPTION_POINTERS uep{&urec, &context};
+    const std::string urep = nxrt::crash_build_report(&uep);
+    CHECK_MSG(has(urep, "  instruction at 0x7100001234: d503201f (unhandled sysop)"), urep);
+}
+
 NXTEST(thread_without_context_says_so) {
     ensure_symbols();
     g_report.clear();
@@ -393,6 +426,7 @@ NXTEST(child_guest_trap_terminates_and_logs) {
     const std::string text = read_file(report);
     CHECK_MSG(has(text, "GUEST TRAP"), "report does not name the guest trap");
     CHECK_MSG(has(text, "HOST EXCEPTION 0xE0000001"), "trap header missing");
+    CHECK_MSG(has(text, "  trap: test trap (0x1234)"), "report does not contain the trap reason and address");
     CHECK_MSG(has(read_file(log), "test trap"), "log does not contain the trap message");
     remove_temp(report);
     remove_temp(log);

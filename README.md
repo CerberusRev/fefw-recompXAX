@@ -121,7 +121,8 @@ processors (Core 2, AMD Phenom) are not supported; Setup and `fefw.exe` say so i
 **Controls**
 
 - Keyboard, mouse or any controller, with matching button prompts
-- HD Rumble on DualSense and Pro Controller (cable or Bluetooth), and all four motors on Xbox controllers
+- HD Rumble on DualSense and Pro Controller (cable or Bluetooth) and on the Switch 2 Pro Controller (cable), and all four motors on
+  Xbox controllers
 
 **Game and setup**
 
@@ -227,8 +228,8 @@ This project stands on the work of others. Thank you.
   mods work the same in both.
 - [zbic](https://github.com/kinnay/zbic) by Yannik Marchand (GPLv2; installed by pip at setup, not included here): ZBIC decompression.
 - [dav1d](https://code.videolan.org/videolan/dav1d) (BSD-2-Clause), [libvpx](https://chromium.googlesource.com/webm/libvpx) (BSD-3-Clause),
-  [Zstandard](https://github.com/facebook/zstd) (BSD), [SDL3](https://github.com/libsdl-org/SDL) (zlib), volk, VulkanMemoryAllocator, Dear ImGui (MIT),
-  Vulkan-Headers (Apache-2.0 or MIT).
+  [Zstandard](https://github.com/facebook/zstd) (BSD), [SDL3](https://github.com/libsdl-org/SDL) (zlib), [libusb](https://libusb.info) (LGPL-2.1-or-later),
+  volk, VulkanMemoryAllocator, Dear ImGui (MIT), Vulkan-Headers (Apache-2.0 or MIT).
 - [astc-encoder](https://github.com/ARM-software/astc-encoder) (Apache-2.0), [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo)
   (MIT or public domain), ISPC (BSD-3-Clause).
 - AMD FidelityFX / FSR SDK headers (MIT), NVIDIA Image Scaling (MIT), NVIDIA Streamline headers (MIT). No AMD, Intel or NVIDIA binaries

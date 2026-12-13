@@ -1,6 +1,6 @@
 # Upscaling and frame generation
 
-The built-in temporal upscaler (TAAU) works on any GPU and needs no extra files. DLSS, FSR 3 and XeSS need their vendor's files,
+The built-in temporal upscaler (TAAU) works on any GPU and needs no extra files. DLSS, FSR 3 / 4 and XeSS need their vendor's files,
 which the launcher downloads under **Settings > Graphics > Upscaler files**. Then choose the upscaler or frame generation under
 **Settings > Graphics > Upscaling and frame generation**.
 
@@ -41,9 +41,9 @@ is too old, and the mod's own answer decides. `fefw.log` shows the outcome on it
 
 </details>
 
-## FSR 3 (any GPU)
+## FSR 3 / FSR 4 (any GPU)
 
-FSR 3 needs AMD's signed FidelityFX files. In **Settings > Graphics > Upscaler files**, under **FSR 3 (AMD) folder**, press **Download the AMD files**
+FSR needs AMD's signed FidelityFX files. In **Settings > Graphics > Upscaler files**, under **FSR (AMD) folder**, press **Download the AMD files**
 (the launcher shows AMD's licence first).
 
 <details>
@@ -53,18 +53,21 @@ Download them from AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAn
 `upscalers\fsr` next to `fefw-launcher.exe` (create the folder):
 
 ```
-amd_fidelityfx_upscaler_vk.dll   amd_fidelityfx_loader_vk.dll   FSR 3 upscaling (Kits/FidelityFX/signedbin of tag v2.4.0)
+amd_fidelityfx_upscaler_vk.dll   amd_fidelityfx_loader_vk.dll   FSR 3 / 4 upscaling (Kits/FidelityFX/signedbin of tag v2.4.0)
 amd_fidelityfx_vk.dll                                            FSR 3 frame generation (PrebuiltSignedDLL of tag v1.1.4)
 ```
 
 </details>
 
-Choose **AMD FSR 3 upscaling** as the Upscaler and/or **AMD FSR 3 frame generation** as Frame generation, then restart
-the game. Frame generation adds one generated frame between two real ones; the HUD and text are taken from the real frames, so they
-stay sharp. It works best with VSync off on a 120 Hz or faster display: with VSync on the game renders at most half the refresh
-rate, and on a display slower than twice the game's frame rate generation pauses. **FSR 3 (AMD) folder** shows whether the files
-are found, and can point to another folder. If a file is missing, `fefw.log` names it and the game carries on with TAAU (or without
-frame generation).
+Choose **AMD FSR 3 / 4 upscaling** as the Upscaler and/or **AMD FSR 3 frame generation** as Frame generation, then restart
+the game. Upscaling uses the newest FidelityFX provider AMD supports on your GPU — **FSR 4** (4.1.x, or a newer driver-provided
+version) on supported AMD hardware (Radeon RX 9000 series FP8, RX 7000 / RX 6000 series INT8, and supported Ryzen APUs) and **FSR 3**
+(3.1.x) on other GPUs; F1 > Graphics and `fefw.log` show the active version (for example `FSR 4.1.2` or `FSR 3.1.6`). Frame generation
+currently uses **FSR 3** (`amd_fidelityfx_vk.dll`, v1.1.4): it adds one generated frame between two real ones, and takes the HUD and text
+from the real frames so they stay sharp. It works best with VSync off on a 120 Hz or faster display: with VSync on the game renders at
+most half the refresh rate, and on a display slower than twice the game's frame rate generation pauses. **FSR (AMD) folder** shows
+whether the files are found, and can point to another folder. If a file is missing, `fefw.log` names it and the game carries on with TAAU
+(or without frame generation).
 
 FSR 3 frame generation also works through Proton (including on handhelds). Its cost scales with the output size, not the render
 scale; [LSFG-VK](../README.md#linux) is also available on Linux as an alternative.

@@ -101,6 +101,7 @@ struct IniKey {
 constexpr IniKey kIni[] = {
     {"fefw", "output", "console", Norm::Text, true, "output resolution"},
     {"fefw", "ultrawide", "auto", Norm::Text, true, "ultrawide"},
+    {"fefw", "ultrawide_hud", "16:9", Norm::Text, true, "ultrawide HUD"},
     {"fefw", "render_ratio", "0", Norm::Number, true, "render scale"},
     {"fefw", "render", "", Norm::Text, true, "fixed render size"},
     {"fefw", "shadow_size", "0", Norm::Number, true, "shadow resolution"},
@@ -117,13 +118,15 @@ constexpr IniKey kIni[] = {
     {"dlss", "upscaler", "taau", Norm::Text, true, "upscaler"},
     {"dlss", "frame_gen", "0", Norm::Text, true, "frame generation"},
     {"dlss", "preset", "default", Norm::Text, false, "DLSS model"},
-    {"dlss", "sharpness", "0", Norm::Number, true, "FSR 3 sharpening"},
+    {"dlss", "sharpness", "0", Norm::Number, true, "FSR sharpening"},
     {"dlss", "history_weight", "12", Norm::Number, true, "TAAU history"},
     {"media", "movies", "host", Norm::Text, true, "movies"},
     {"log", "level", "info", Norm::Text, false, "log level"},
     {"gfx", "log_fps", "0", Norm::Bool, true, "frame rate log"},
     {"play", "log_status", "0", Norm::Bool, true, "play status log"},
     {"input", "jc2_mouse", "auto", Norm::Text, false, "mouse controls"},
+    {"fefw", "mouse_style", "pc", Norm::Text, true, "mouse style"},
+    {"fefw", "menu_pointer_commands", "0", Norm::Bool, true, "battle commands"},
     {"diag", "hitch_summary_s", "10", Norm::Number, true, "frame summary log"},
     {"update", "check", "1", Norm::Bool, false, "update check"},
 };
@@ -163,6 +166,13 @@ std::string canonical_ini(const IniKey& k, const std::string& v) {
         if (!std::strcmp(k.key, "output")) {
             if (n == "4k") return "2160p";
             if ((n == "console" || n.empty()) && !hh) return "1440p";
+        } else if (!std::strcmp(k.key, "ultrawide")) {
+            if (n == "0" || n == "false" || n == "no") return "off";
+            if (n == "1" || n == "true" || n == "yes" || n == "on" || n.empty()) return "auto";
+        } else if (!std::strcmp(k.key, "ultrawide_hud")) {
+            if (n.empty() || n == "off" || n == "0" || n == "false" || n == "no" || n == "16_9" || n == "16x9") return "16:9";
+            if (n == "21_9" || n == "21x9") return "21:9";
+            if (n == "full" || n == "auto" || n == "on" || n == "1" || n == "true" || n == "yes") return "wide";
         } else if (!std::strcmp(k.key, "render_ratio")) {
             const double d = std::atof(n.c_str());
             if (d == 0.0) return "0.5";
@@ -174,7 +184,7 @@ std::string canonical_ini(const IniKey& k, const std::string& v) {
             if ((n == "console" || n.empty()) && !hh) return "docked";
         }
     } else if (!std::strcmp(k.sec, "dlss")) {
-        if (!std::strcmp(k.key, "upscaler") && n == "fsr") return "fsr3";
+        if (!std::strcmp(k.key, "upscaler") && (n == "fsr" || n == "fsr4")) return "fsr3";
         if (!std::strcmp(k.key, "frame_gen")) {
             if (n == "off" || n == "false" || n == "none" || n.empty()) return "0";
             if (n == "1" || n == "dlssg" || n == "on") return "dlss";
@@ -192,6 +202,14 @@ bool output_allows_ultrawide(const std::string& raw) {
     int w = 0, h = 0;
     if (std::sscanf(o.c_str(), "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) return false;
     return wide_aspect(w, h) || static_cast<double>(w) * 9.0 * 1.01 < static_cast<double>(h) * 16.0;
+}
+
+bool output_allows_wide_hud(const std::string& raw) {
+    const std::string o = lower(raw);
+    if (o == "window") return true;
+    int w = 0, h = 0;
+    if (std::sscanf(o.c_str(), "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) return false;
+    return wide_aspect(w, h);
 }
 
 // ---- the menu's state (one per process; the presenting thread only) --------------------------------------------------------------------
@@ -538,6 +556,8 @@ constexpr const char* kOutputVals[] = {"720p", "1080p", "1440p", "2160p", "2560x
 constexpr int kOutputCount = static_cast<int>(std::size(kOutputVals));
 constexpr const char* kWideNames[] = {"Auto (non-16:9 outputs)", "Off (stretch 16:9)"};
 constexpr const char* kWideVals[] = {"auto", "off"};
+constexpr const char* kWideHudNames[] = {"16:9 (centred, default)", "21:9", "Full width"};
+constexpr const char* kWideHudVals[] = {"16:9", "21:9", "wide"};
 
 void refresh_monitors(Menu& m) {
     const double now = ImGui::GetTime();
@@ -619,8 +639,9 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
             }
         }
         const bool uw_allowed = output_allows_ultrawide(ini_now(out));
+        const IniKey& uw = *ini_key("fefw", "ultrawide");
         ImGui::BeginDisabled(!uw_allowed);
-        ini_combo_row(m, *ini_key("fefw", "ultrawide"), "Ultrawide",
+        ini_combo_row(m, uw, "Ultrawide",
                       uw_allowed
                           ? "An output wider than 16:9 (21:9, 32:9, or a wide window with Output resolution = Window size at start) widens the 3D view and "
                             "keeps the menus, HUD, text and movies in the centred 16:9 area, after Kompas9's ultrawide patch. A narrower output "
@@ -628,12 +649,30 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
                           : "Only applies to non-16:9 outputs (21:9, 32:9, 16:10, or Window size at start).",
                       kWideNames, kWideVals, 2);
         ImGui::EndDisabled();
+        const bool hud_allowed = output_allows_wide_hud(ini_now(out)) && canonical_ini(uw, ini_now(uw)) != "off";
+        ImGui::BeginDisabled(!hud_allowed);
+        ini_combo_row(m, *ini_key("fefw", "ultrawide_hud"), "Ultrawide HUD",
+                      hud_allowed
+                          ? "How wide the gameplay HUD (minimap, date, controls, battle and world-map corner widgets) spreads on an ultrawide output. "
+                            "16:9 keeps everything centred (required for mouse-clicking corner HUD items). 21:9 reaches the edges on 21:9 screens and "
+                            "caps 32:9 HUDs to 21:9. Full width pushes HUD corners to the edges of any ultrawide output. Menus, dialogue and movies stay 16:9."
+                          : "Needs Ultrawide on with a wide output.",
+                      kWideHudNames, kWideHudVals, 3);
+        ImGui::EndDisabled();
         end_rows();
     }
     const WideInfo wi = wide_info();
-    if (wi.active)
-        ImGui::TextDisabled(tr("Ultrawide now: %d x %d, %.2fx a 16:9 picture's width; UI in the centred %d x %d"), wi.out_w, wi.out_h,
-                            static_cast<double>(wi.k), static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0)), wi.out_h);
+    if (wi.active) {
+        const int ui_w = static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0));
+        if (wi.hud_k > 1.001f) {
+            const int hud_w = static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0 * static_cast<double>(wi.hud_k)));
+            ImGui::TextDisabled(tr("Ultrawide now: %d x %d, %.2fx a 16:9 picture's width; menus in %d x %d, HUD in %d x %d"), wi.out_w, wi.out_h,
+                                static_cast<double>(wi.k), ui_w, wi.out_h, hud_w, wi.out_h);
+        } else {
+            ImGui::TextDisabled(tr("Ultrawide now: %d x %d, %.2fx a 16:9 picture's width; UI in the centred %d x %d"), wi.out_w, wi.out_h,
+                                static_cast<double>(wi.k), ui_w, wi.out_h);
+        }
+    }
 
     section("Scaling to the window");
     if (begin_rows("scale")) {
@@ -674,8 +713,8 @@ constexpr const char* kDetailLevelNames[] = {"Full", "Reduced"};
 constexpr const char* kDetailLevelVals[] = {"full", "reduced"};
 constexpr const char* kPresetNames[] = {"Low", "Medium (console)", "High", "Ultra"};
 static_assert(std::size(kPresetNames) == kGraphicsPresetCount);
-constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "NVIDIA DLSS (RTX, Streamline)", "AMD FSR 3 (FidelityFX)",
-                                          "Intel XeSS (DP4a)", "Auto (DLSS, XeSS, FSR 3, TAAU)"};
+constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "NVIDIA DLSS (RTX, Streamline)", "AMD FSR (3 / 4, FidelityFX)",
+                                          "Intel XeSS (DP4a)", "Auto (DLSS, XeSS, FSR, TAAU)"};
 constexpr const char* kUpscalerVals[] = {"taau", "dlss", "fsr3", "xess", "auto"};
 constexpr int kUpscalerCount = static_cast<int>(std::size(kUpscalerVals));
 constexpr const char* kFgNames[] = {"Off", "NVIDIA DLSS Frame Generation (RTX 40 or newer)", "AMD FSR 3 frame generation"};
@@ -710,7 +749,7 @@ void upscaling_group(Menu& m) {
         const IniKey& up = *ini_key("dlss", "upscaler");
         ini_combo_row(m, up, "Upscaler",
                       "What answers the game's DLSS calls. TAAU needs nothing; DLSS needs an RTX GPU and the Streamline DLLs ([upscale] dlss_dll); "
-                      "FSR 3 runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll); "
+                      "FSR runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll; uses FSR 4 on supported AMD GPUs and FSR 3 elsewhere); "
                       "XeSS runs on any GPU with DP4a (best on Intel Arc) and needs libxess.dll (upscalers\\xess next to the launcher, or "
                       "[upscale] xess_dll). One that cannot run falls back to TAAU and the log names the missing file.",
                       kUpscalerNames, kUpscalerVals, kUpscalerCount);
@@ -728,7 +767,7 @@ void upscaling_group(Menu& m) {
             }
         }
         if (u == "fsr3")
-            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
+            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR sharpening", nullptr,
                           std::array<const char*, 5>{"Off", "0.25", "0.5", "0.75", "1 (sharpest)"}.data(),
                           std::array<const char*, 5>{"0", "0.25", "0.5", "0.75", "1"}.data(), 5);
         if (u == "taau" || u.empty())
@@ -772,8 +811,9 @@ void upscaling_group(Menu& m) {
                             capped ? (std::string(" ") + tr("(above 1440p the game's render-target pool holds half per side at most)")).c_str() : "",
                             wide_next && wide_aspect(ow, oh) ? tr(", ultrawide") : "");
     }
-    const char* in_use = nvn::be::dlss_upscaler_in_use();
-    ImGui::TextDisabled(tr("Running: %s. Files found: DLSS %s, FSR 3 %s, XeSS %s."), in_use ? in_use : tr("no DLSS call yet"),
+    const render_status::Snapshot rs = render_status::snapshot();
+    const char* in_use = rs.seen && rs.detail[0] ? rs.detail : nvn::be::dlss_upscaler_in_use();
+    ImGui::TextDisabled(tr("Running: %s. Files found: DLSS %s, FSR %s, XeSS %s."), in_use ? in_use : tr("no DLSS call yet"),
                         extras::temporal_dlss_available() ? tr("yes") : tr("no"), extras::temporal_ffx_available() ? tr("yes") : tr("no"),
                         extras::temporal_xess_available() ? tr("yes") : tr("no"));
 }
@@ -916,10 +956,11 @@ void live_status_group() {
         const uint64_t now = FrameLimiter::now_ns();
         if (!last || now - last >= 1000000000ull) {
             last = now;
+            const char* actual_raw = s.detail[0] ? s.detail : render_status::backend_name(s.actual);
             NXLOG_D(kTag,
                     "live render state: seen %d, upscaler %s -> %s (fallback %d)%s%s, render %dx%d -> %dx%d (%d%%), screen %dx%d, "
                     "frame generation %s (dlss %d, fsr3 %d), pause %s, status %u, %u game frames, %u shown, %u generated (%.1f -> %.1f fps), measured %d",
-                    s.seen ? 1 : 0, render_status::backend_name(s.configured), render_status::backend_name(s.actual), s.fallback ? 1 : 0,
+                    s.seen ? 1 : 0, render_status::backend_name(s.configured), actual_raw, s.fallback ? 1 : 0,
                     s.reason[0] ? ", reason: " : "", s.reason, s.render_w, s.render_h, s.output_w, s.output_h, s.percent, s.screen_w, s.screen_h,
                     render_status::framegen_name(s.fg), s.fg_dlss ? 1 : 0, s.fg_ffx ? 1 : 0, render_status::pause_name(s.pause), s.status,
                     s.game_frames, s.shown_frames, s.generated, s.game_fps, s.shown_fps, s.measured ? 1 : 0);
@@ -932,11 +973,11 @@ void live_status_group() {
     }
     if (s.seen) {
         // The backend that really ran, and the one the configuration asked for when they differ.
+        const char* actual_label = s.detail[0] ? s.detail : tr(render_status::backend_name(s.actual));
         if (s.fallback)
-            ImGui::Text(tr("Upscaler: %s -> %s (fell back)"), tr(render_status::backend_name(s.configured)),
-                        tr(render_status::backend_name(s.actual)));
+            ImGui::Text(tr("Upscaler: %s -> %s (fell back)"), tr(render_status::backend_name(s.configured)), actual_label);
         else
-            ImGui::Text(tr("Upscaler: %s (%s)"), tr(render_status::backend_name(s.actual)),
+            ImGui::Text(tr("Upscaler: %s (%s)"), actual_label,
                         s.configured == render_status::Backend::Auto ? tr("chosen by Auto") : tr("as configured"));
         if (s.fallback && s.reason[0]) nxrt::gfx::text_wrapped("%s", s.reason);
         // The pass's own extents: the input it upscaled and the output it wrote.
@@ -1339,6 +1380,24 @@ void mouse_section(UiHost& host, Menu& m) {
             "window (the game draws its own cursor). A key, the controller, Alt+Tab or F1 frees it.");
         if (check(m, "##jc2c", &ms.jc2_capture)) apply(host, m);
         ImGui::EndDisabled();
+        // [fefw] mouse_style: point and click with the Windows pointer, or the game's own mouse controls (fefw_game.h pc_mouse_style)
+        constexpr const char* kStyleNames[] = {"PC mouse (point and click)", "The game's Joy-Con 2 mouse"};
+        constexpr const char* kStyleVals[] = {"pc", "game"};
+        ImGui::BeginDisabled(mouse_off);
+        ini_combo_row(m, *ini_key("fefw", "mouse_style"), "Mouse style",
+                      "PC mouse: the Windows pointer stays visible; the map cursor goes to the space under it, menus select what it points at, "
+                      "the wheel steps through lists and the camera in bases and dungeons turns with the mouse itself. The game's Joy-Con 2 "
+                      "mouse: the game's own mouse controls, where moving the mouse works like a stick.",
+                      kStyleNames, kStyleVals, 2);
+        constexpr const char* kCommandNames[] = {"Wheel only", "Point and click"};
+        constexpr const char* kCommandVals[] = {"0", "1"};
+        ImGui::BeginDisabled(lower(ini_now(*ini_key("fefw", "mouse_style"))) == "game");
+        ini_combo_row(m, *ini_key("fefw", "menu_pointer_commands"), "Battle commands",
+                      "The unit command menu in battle (Attack, Items, Wait...) sits beside the map cursor, where the pointer passes on its way. "
+                      "Wheel only: the wheel moves its selection and a click picks it. Point and click: it follows the pointer like other menus.",
+                      kCommandNames, kCommandVals, 2);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
         const MouseInfo mi = mouse_info();
         const hid::Jc2Stats js = hid::jc2_mouse_stats();
         row(m, "Now", When::Info, nullptr);
@@ -1351,7 +1410,8 @@ void mouse_section(UiHost& host, Menu& m) {
 
 // ---- Vibration & haptics ----------------------------------------------------------------------------------------------------------------
 // How the game's HD Rumble value reaches the pad. The backends live in gfx/haptic.cpp: the standard two-motor rumble always
-// works, the DualSense gets real haptics, a Switch Pro Controller gets HD Rumble packets, an Xbox pad its four motors. The state line reports
+// works, the DualSense gets real haptics, a Switch Pro Controller gets HD Rumble packets (a Switch 2 Pro Controller its HD Rumble 2
+// reports), an Xbox pad its four motors. The state line reports
 // what is actually driving the pad, not what was asked for.
 constexpr const char* kHapticNames[] = {"Automatic", "Off", "Standard rumble"};
 constexpr int kHapticCount = 3;

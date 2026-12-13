@@ -3,7 +3,7 @@
 // host upscaler of [dlss] upscaler, then copies the result into the output texture (a blit: any colour format, any resolution scale).
 //   taau      the built-in temporal upscaler (extras/taau.h), default: jitter, motion vectors, depth, the bias mask and the reset are used
 //   bilinear  the input at its unjittered position, no history (a reference, and what Eden showed before its tensor fix)
-//   fsr3      AMD FSR 3.1 through the FidelityFX DLLs (extras/temporal_ffx.cpp), else taau
+//   fsr3      AMD FSR 3 / FSR 4 through the FidelityFX DLLs (extras/temporal_ffx.cpp; FSR 4 on supported AMD GPUs, FSR 3 elsewhere), else taau
 //   dlss      NVIDIA DLSS through Streamline (extras/temporal_dlss.cpp; Streamline is started before the Vulkan instance), else taau
 //   xess      Intel XeSS Super Resolution through libxess.dll (extras/temporal_xess.cpp; the device is made for it at start), else taau
 //   auto      dlss when Streamline started, else xess when libxess.dll was found and the device was made for it, else fsr3 when its DLLs
@@ -57,9 +57,9 @@ const Settings& settings() {
         Settings r;
         std::string u = config_get_str("dlss", "upscaler", "taau");
         for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        r.upscaler = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
+        r.upscaler = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr4" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
                    : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
-        if (u != "taau" && u != "bilinear" && u != "spatial" && u != "fsr3" && u != "fsr" && u != "dlss" && u != "xess" && u != "auto")
+        if (u != "taau" && u != "bilinear" && u != "spatial" && u != "fsr3" && u != "fsr4" && u != "fsr" && u != "dlss" && u != "xess" && u != "auto")
             NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
         r.jitter_sign = static_cast<int>(config_get_int("dlss", "jitter_sign", 0));
         r.mv_sign = static_cast<int>(config_get_int("dlss", "mv_sign", 0));
@@ -74,7 +74,7 @@ const char* upscaler_name(Upscaler u) {
     switch (u) {
         case Upscaler::Taau: return "taau (built-in temporal)";
         case Upscaler::Bilinear: return "bilinear";
-        case Upscaler::Fsr3: return "FSR 3";
+        case Upscaler::Fsr3: return "FSR";
         case Upscaler::Dlss: return "DLSS (Streamline)";
         case Upscaler::Xess: return "XeSS";
         default: return "auto";
@@ -418,7 +418,7 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
 
 // The SDK upscalers through the TemporalFrame interface (temporal.h). False: nothing recorded.
 bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::TaauPrepFrame& prep, VkExtent2D in, VkExtent2D out, const float jitter[2],
-             bool reset, float frame_ms, const char** why = nullptr) {
+             bool reset, float frame_ms, const char** why = nullptr, const char** active_name = nullptr) {
     extras::TemporalBackend* be = u == Upscaler::Fsr3   ? extras::temporal_ffx(&device())
                                   : u == Upscaler::Xess ? extras::temporal_xess(&device())
                                                         : extras::temporal_dlss(&device(), e.net->method == 2);
@@ -467,6 +467,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
         if (why) *why = be->last_failure();
         return false;
     }
+    if (active_name) *active_name = be->name();
     gpu::memory_barrier(f.cb);
     return true;
 }
@@ -628,7 +629,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
                                n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         const char* why = nullptr;
-        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why)) {
+        const char* active_name = nullptr;
+        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why, &active_name)) {
             blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
             n.sdk_in = in_img;
@@ -638,7 +640,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             ++n.evals;
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             render_status::set_upscaler(configured, status_backend(u), static_cast<int>(in_img.width), static_cast<int>(in_img.height),
-                                        static_cast<int>(out_img.width), static_cast<int>(out_img.height));
+                                        static_cast<int>(out_img.width), static_cast<int>(out_img.height), active_name ? active_name : "");
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img);
             feed_framegen(f, n, prep, in_img, out_img, tf.jitter, sdk_reset, tf.depth_inverted, true);   // FSR 3, DLSS, XeSS: out_img is the evaluated picture
             return;

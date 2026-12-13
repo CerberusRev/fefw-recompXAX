@@ -11,6 +11,10 @@
 //   Switch Pro Controller -> 10-byte sub-command 0x10 packets: on a cable as fast as the engine ticks (the last non-silent one
 //                            is re-sent every 40 ms so the pad's own watchdog does not cut a long rumble short); over
 //                            Bluetooth through the library's Compatible limiter (newest value, 32 ms apart, 40 ms resend)
+//   Switch 2 Pro (cable)  -> 64-byte HD Rumble 2 output reports 0x02 from the library's experimental builder: three 5 ms
+//                            samples per hand in each, one report every 15 ms while something plays, three silent ones when it
+//                            stops. SDL queues them on its rumble thread (cmake/sdl_switch2_checked.cmake teaches the pinned SDL
+//                            to take them). SDL has no Bluetooth driver for this pad, so there is no wireless path
 //   Xbox One / Series     -> the four motors (two grips, two triggers) from the library's converter, through SDL's rumble calls
 //   anything else         -> the standard rumble, which play.cpp keeps sending itself (legacy_rumble() stays true)
 //
@@ -73,6 +77,10 @@ constexpr int64_t kStaleUs = 250000;                 // silence watchdog: no new
 constexpr uint64_t kEnumPeriodNs = 2000000000ull;    // the DualSense audio endpoint takes 1-2 s to appear after the cable
 constexpr int kSendFailuresBeforeFallback = 3;       // SDL refusing the packets this many times drops back to the rumble
 constexpr int64_t kProResendUs = 40000;              // wired Pro Controller: re-send the last non-silent packet this often
+constexpr uint16_t kPro2Product = 0x2069;            // RENHDRUM_PRO2_PID: the Switch 2 Pro Controller (vendor 0x057E)
+constexpr int kPro2ReportSize = 64;                  // RENHDRUM_PRO2_REPORT_SIZE: one output report 0x02
+constexpr uint16_t kPro2AmpCeiling = 450;            // RENHDRUM_PRO2_AMP_CEILING_DEFAULT: SDL's own cap for this pad (29000/65535)
+constexpr int kPro2StopReports = 3;                  // silent reports when the pad is let go, as the library's own hosts send
 constexpr int32_t kBtLevelCompatible = 4;            // RenHdcSettings.bluetooth_level: Compatible, safe on an unpatched SDL3
 constexpr size_t kDsBtReportSize = 142;              // RENHDRUM_DS5_BT_REPORT_SIZE
 constexpr uint64_t kDsBtPeriodNs = 10666666ull;      // RENHDRUM_DS5_BT_PERIOD_NS
@@ -111,6 +119,7 @@ struct RenSettings {
 struct RenEngine;
 struct RenDsDsp;
 struct RenXbox;
+struct RenPro2;
 
 // The core entry points are required; each controller's group is "use if present": a library without it only leaves that
 // controller on the standard rumble.
@@ -122,6 +131,7 @@ struct Api {
     bool has_ds_hd = false;    // DualSense HD haptics: the controller speaker
     bool has_ds_bt36 = false;  // ... and report 0x36, which carries it wirelessly
     bool has_xbox = false;     // Xbox four-motor converter
+    bool has_pro2 = false;     // Switch 2 Pro Controller HD Rumble 2 reports
     HMODULE dll = nullptr;
     uint32_t (*version)() = nullptr;
     int32_t (*settings_default)(RenSettings*) = nullptr;
@@ -144,6 +154,11 @@ struct Api {
     int32_t (*xb_push)(RenXbox*, int64_t, bool, float, float, float, float) = nullptr;
     int32_t (*xb_tick)(RenXbox*, int64_t, uint16_t*) = nullptr;
     int32_t (*xb_resend)(RenXbox*) = nullptr;
+    RenPro2* (*p2_create)(uint16_t) = nullptr;
+    void (*p2_destroy)(RenPro2*) = nullptr;
+    int32_t (*p2_push)(RenPro2*, int64_t, bool, float, float, float, float) = nullptr;
+    int32_t (*p2_build)(RenPro2*, int64_t, uint8_t*) = nullptr;
+    int32_t (*p2_silent)(RenPro2*, uint8_t*) = nullptr;
 };
 
 Api& api() {
@@ -247,13 +262,18 @@ bool load_api() {
                  bind(a.dll, "renhdrum_xbox_rumble_push_half_sample", &a.xb_push) &&
                  bind(a.dll, "renhdrum_xbox_rumble_tick", &a.xb_tick) &&
                  bind(a.dll, "renhdrum_xbox_rumble_resend", &a.xb_resend);
+    a.has_pro2 = bind(a.dll, "renhdrum_pro2_create", &a.p2_create) &&
+                 bind(a.dll, "renhdrum_pro2_destroy", &a.p2_destroy) &&
+                 bind(a.dll, "renhdrum_pro2_push_half_sample", &a.p2_push) &&
+                 bind(a.dll, "renhdrum_pro2_build_report", &a.p2_build) &&
+                 bind(a.dll, "renhdrum_pro2_silent_report", &a.p2_silent);
     // The game is a Switch 2 title: its values use the Switch 2 ranges, and the library picks its Switch 2 curves for every
     // controller from this one global switch.
     a.set_nx2(2);
     a.ok = true;
-    NXLOG_I(kTag, "renhdrum %u.%u.%u loaded (DualSense %s, DualSense Bluetooth %s, Xbox %s)", (a.version() >> 16) & 0xFF,
-            (a.version() >> 8) & 0xFF, a.version() & 0xFF, a.has_ds ? "yes" : "no", a.has_ds_bt ? "yes" : "no",
-            a.has_xbox ? "yes" : "no");
+    NXLOG_I(kTag, "renhdrum %u.%u.%u loaded (DualSense %s, DualSense Bluetooth %s, Xbox %s, Switch 2 Pro %s)",
+            (a.version() >> 16) & 0xFF, (a.version() >> 8) & 0xFF, a.version() & 0xFF, a.has_ds ? "yes" : "no",
+            a.has_ds_bt ? "yes" : "no", a.has_xbox ? "yes" : "no", a.has_pro2 ? "yes" : "no");
     return true;
 }
 
@@ -292,6 +312,7 @@ struct PadState {
     uint16_t product = 0;
     bool dualsense = false;
     bool pro = false;                 // Pro Controller or Joy-Con (Nintendo's HD Rumble packets)
+    bool pro2 = false;                // Switch 2 Pro Controller (HD Rumble 2 reports)
     bool xbox = false;
     bool bt = false;                  // SDL says wireless
     bool wired = false;               // SDL says wired (both false: SDL does not know)
@@ -308,6 +329,7 @@ std::mutex g_eng_mu;                      // the engines and the DSP, and the Pr
 RenEngine* g_engine = nullptr;
 RenDsDsp* g_dsp = nullptr;
 RenXbox* g_xbox = nullptr;
+RenPro2* g_pro2 = nullptr;
 int64_t g_at[2] = {0, 0};                 // last push per hand, microseconds
 bool g_muted[2] = {false, false};         // the watchdog already sent the neutral sample for this hand
 bool g_pro_wired = false;                 // the Pro Controller engine drives a cable: the host does the 40 ms resend
@@ -516,18 +538,20 @@ bool audio_alive() {
 
 // ---- the 1 ms worker --------------------------------------------------------------------------------------------------------
 
-// Sent by the worker and by detach(). Returns what SDL said, so a pad that refuses the packets can be noticed instead of
-// being counted as driven. g_host_mu is taken here and released before returning: SDL's own write may block on the pad.
-bool send_packet(const uint8_t* pkt) {
+// Sent by the worker, by detach() and by the Switch 2 probe: a Pro Controller's 10-byte packet or a Switch 2 Pro Controller's
+// 64-byte report. Returns what SDL said, so a pad that refuses the packets can be noticed instead of being counted as driven.
+// g_host_mu is taken here and released before returning: SDL's own write may block on the pad.
+bool send_packet(const uint8_t* pkt, int size) {
     std::lock_guard<std::mutex> lk(g_host_mu);
     if (!g_pad.joy) return false;
-    return SDL_SendJoystickEffect(g_pad.joy, pkt, 10);
+    return SDL_SendJoystickEffect(g_pad.joy, pkt, size);
 }
 
-// One hand's value to whichever of the three backends exists (only one does at a time). g_eng_mu must be held. Every path
+// One hand's value to whichever of the four backends exists (only one does at a time). g_eng_mu must be held. Every path
 // that feeds a backend goes through here: the game's values, the silence watchdog and the master switch.
 void push_locked(int64_t t, int side, float al, float fl, float ah, float fh) {
     if (g_engine) api().push_half(g_engine, t, side == 1, al, fl, ah, fh);
+    else if (g_pro2) api().p2_push(g_pro2, t, side == 1, al, fl, ah, fh);
     else if (g_xbox) api().xb_push(g_xbox, t, side == 1, al, fl, ah, fh);
     else if (g_dsp) api().dsp_set_half(g_dsp, side == 1, al, fl, ah, fh);
 }
@@ -601,6 +625,7 @@ int bt_writer(void*) {
 
 int worker(void*) {
     uint8_t pkt[10];
+    uint8_t report[kPro2ReportSize];
     uint16_t motors[4] = {};
     int64_t xb_retry_at = 0;   // the next time a refused Xbox send may be retried
     uint64_t last_report = 0;
@@ -608,12 +633,13 @@ int worker(void*) {
         const int64_t t = now_us();
         const Backend be = g_backend.load(std::memory_order_relaxed);
         int ready = 0;
+        int p2_ready = 0;
         int xb_ready = 0;
         {
             std::lock_guard<std::mutex> lk(g_eng_mu);
             // Silence watchdog: a menu or a loading screen stops the game's values without sending a zero. Every backend needs
-            // it: without it the engine, the converter or the DSP would keep the last value for ever once the game stops sending
-            // (a long rumble outliving the hit is the classic bug). Only one of the three exists at a time.
+            // it: without it the engines, the converter or the DSP would keep the last value for ever once the game stops
+            // sending (a long rumble outliving the hit is the classic bug). Only one of the four exists at a time.
             for (int s = 0; s < 2; ++s) {
                 if (g_at[s] && !g_muted[s] && t - g_at[s] > kStaleUs) {
                     push_locked(t, s, 0.f, 160.f, 0.f, 320.f);
@@ -634,10 +660,22 @@ int worker(void*) {
                     ready = 1;
                 }
             }
+            // The Switch 2 Pro Controller: the builder says when a report is due (every 15 ms while something plays, then three
+            // silent ones) and replays a steady value by itself, so unlike the wired Pro Controller there is no resend here.
+            if (be == Backend::Pro2 && g_pro2) p2_ready = api().p2_build(g_pro2, t, report);
             if (be == Backend::Xbox && g_xbox) xb_ready = api().xb_tick(g_xbox, t, motors);
         }
+        const uint8_t* out = nullptr;   // the HD Rumble packet or report that is due, if one is
+        int out_size = 0;
         if (be == Backend::ProController && ready == 1) {
-            if (send_packet(pkt)) {
+            out = pkt;
+            out_size = static_cast<int>(sizeof(pkt));
+        } else if (be == Backend::Pro2 && p2_ready == 1) {
+            out = report;
+            out_size = kPro2ReportSize;
+        }
+        if (out) {
+            if (send_packet(out, out_size)) {
                 g_packets.fetch_add(1, std::memory_order_relaxed);
                 g_send_fail.store(0, std::memory_order_relaxed);
             } else if (g_send_fail.fetch_add(1, std::memory_order_relaxed) + 1 >= kSendFailuresBeforeFallback) {
@@ -808,6 +846,46 @@ bool start_dualsense_bt(const PadState& pad) {
     return true;
 }
 
+// Starts the Switch 2 Pro Controller path: the library's HD Rumble 2 builder, its reports sent through SDL_SendJoystickEffect,
+// which the pinned SDL takes for this pad because cmake/sdl_switch2_checked.cmake taught it to. One silent report goes first:
+// an SDL that does not take the reports says so there, before the pad is claimed. Main thread, g_life_mu held. False leaves
+// the pad on the standard rumble, with the reason in the detail line.
+bool start_pro2(const PadState& pad) {
+    if (!api().has_pro2 || pad.bt) {
+        // An older library, or a wireless link: SDL drives this pad only over USB, so that is not expected. A link SDL cannot
+        // name is let through, as SDL's driver for this pad has a cable whenever it runs; the probe below settles the rest.
+        note("%s has no haptic backend here: standard rumble in use", pad.name);
+        return false;
+    }
+    RenPro2* h = api().p2_create(kPro2AmpCeiling);
+    if (!h) {
+        note("the HD Rumble engine did not start, standard rumble in use");
+        return false;
+    }
+    uint8_t probe[kPro2ReportSize];
+    if (api().p2_silent(h, probe) < 0 || !send_packet(probe, kPro2ReportSize)) {
+        NXLOG_W(kTag, "pad \"%s\": SDL did not take an HD Rumble 2 report (%s)", pad.name, SDL_GetError());
+        api().p2_destroy(h);
+        note("the pad did not take the HD Rumble 2 reports: standard rumble in use");
+        return false;
+    }
+    // The reports own the actuators now: SDL's own rumble goes to zero, so its reports stop coming in between.
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        if (g_pad.joy) SDL_RumbleJoystick(g_pad.joy, 0, 0, 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_eng_mu);
+        g_pro2 = h;
+        g_at[0] = g_at[1] = 0;
+        g_muted[0] = g_muted[1] = false;
+    }
+    g_backend.store(Backend::Pro2, std::memory_order_relaxed);
+    g_running.store(true, std::memory_order_relaxed);
+    note("HD Rumble 2 reports, on the wire");
+    return true;
+}
+
 // Called with g_life_mu held and nothing else: it waits for the worker, so no inner lock may be held here.
 void detach() {
     const Backend was = g_backend.load(std::memory_order_relaxed);
@@ -817,6 +895,7 @@ void detach() {
     g_bt36 = false;
     close_dualsense_audio();
     RenXbox* xbox = nullptr;
+    RenPro2* pro2 = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_eng_mu);
         if (g_engine) {
@@ -825,6 +904,8 @@ void detach() {
         }
         xbox = g_xbox;
         g_xbox = nullptr;
+        pro2 = g_pro2;   // the worker has stopped: from here on only this thread uses the builder
+        g_pro2 = nullptr;
         g_at[0] = g_at[1] = 0;
         g_muted[0] = g_muted[1] = false;
         g_pro_wired = false;
@@ -833,7 +914,13 @@ void detach() {
     }
     if (was == Backend::ProController) {   // a neutral packet so the pad does not keep buzzing
         static const uint8_t kStop[10] = {0x10, 0, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
-        send_packet(kStop);
+        send_packet(kStop, static_cast<int>(sizeof(kStop)));
+    }
+    if (pro2) {   // silent reports so the pad does not keep buzzing (only while it still took them), then the builder goes
+        uint8_t stop[kPro2ReportSize];
+        for (int i = 0; was == Backend::Pro2 && i < kPro2StopReports; ++i)
+            if (api().p2_silent(pro2, stop) >= 0) send_packet(stop, kPro2ReportSize);
+        api().p2_destroy(pro2);
     }
     if (xbox) {   // all four motors to zero, then the converter goes
         static const uint16_t kZero[4] = {0, 0, 0, 0};
@@ -936,6 +1023,8 @@ void attach() {
         g_backend.store(Backend::ProController, std::memory_order_relaxed);
         g_running.store(true, std::memory_order_relaxed);
         note(pro_bt ? "sub-command 0x10 packets over Bluetooth, Compatible pacing" : "sub-command 0x10 packets, on the wire");
+    } else if (pad.pro2) {
+        start_pro2(pad);   // sets the backend, or the reason it could not
     } else if (pad.xbox) {
         if (!api().has_xbox) {
             note("this renhdrum.dll has no Xbox rumble: standard rumble in use");
@@ -964,10 +1053,11 @@ void attach() {
         note("%s has no haptic backend here: standard rumble in use", pad.name);
     }
     const Backend be = g_backend.load(std::memory_order_relaxed);
-    // Every backend needs the 1 ms worker: the Pro Controller and the Xbox pad to turn values into packets and motor values,
-    // the DualSense for the silence watchdog, the wired one also to keep looking for its audio endpoint, and all of them for
-    // the test pattern.
-    if ((be == Backend::ProController || be == Backend::DualSenseUsb || be == Backend::DualSenseBt || be == Backend::Xbox) &&
+    // Every backend needs the 1 ms worker: the two Pro Controllers and the Xbox pad to turn values into packets, reports and
+    // motor values, the DualSense for the silence watchdog, the wired one also to keep looking for its audio endpoint, and all
+    // of them for the test pattern.
+    if ((be == Backend::ProController || be == Backend::Pro2 || be == Backend::DualSenseUsb || be == Backend::DualSenseBt ||
+         be == Backend::Xbox) &&
         !g_thread) {
         g_run.store(true, std::memory_order_relaxed);
         bool started = false;
@@ -1045,6 +1135,7 @@ const char* backend_name(Backend b) {
         case Backend::DualSenseUsb: return "DualSense haptics (USB)";
         case Backend::DualSenseBt: return "DualSense haptics (Bluetooth)";
         case Backend::Xbox: return "Xbox four-motor rumble";
+        case Backend::Pro2: return "HD Rumble packets";   // the detail line tells the two Pro Controllers apart
         default: return "none";
     }
 }
@@ -1108,7 +1199,8 @@ void pad_added(uint32_t instance_id) {
         g_pad.product = product;
         g_pad.dualsense = dualsense;
         g_pad.pro = is_pro(vendor, product);
-        g_pad.xbox = xbox && !g_pad.dualsense && !g_pad.pro;
+        g_pad.pro2 = vendor == 0x057E && product == kPro2Product;
+        g_pad.xbox = xbox && !g_pad.dualsense && !g_pad.pro && !g_pad.pro2;
         g_pad.bt = ds_bt || conn == SDL_JOYSTICK_CONNECTION_WIRELESS;
         g_pad.wired = !ds_bt && conn == SDL_JOYSTICK_CONNECTION_WIRED;
         g_pad.rumble = rumble;
@@ -1145,7 +1237,9 @@ void push(uint32_t npad_slot, int hand, float amp_low, float freq_low, float amp
         return;
     }
     const Backend be = g_backend.load(std::memory_order_relaxed);
-    if (be != Backend::ProController && be != Backend::DualSenseUsb && be != Backend::DualSenseBt && be != Backend::Xbox) return;
+    if (be != Backend::ProController && be != Backend::Pro2 && be != Backend::DualSenseUsb && be != Backend::DualSenseBt &&
+        be != Backend::Xbox)
+        return;
     const float scale = strength_scale();
     const float al = std::clamp(amp_low * scale, 0.f, 1.f);
     const float ah = std::clamp(amp_high * scale, 0.f, 1.f);
@@ -1160,7 +1254,7 @@ void push(uint32_t npad_slot, int hand, float amp_low, float freq_low, float amp
     g_pushes.fetch_add(1, std::memory_order_relaxed);
     const int64_t t = now_us();
     std::lock_guard<std::mutex> lk(g_eng_mu);
-    if (!g_engine && !g_xbox && !g_dsp) return;
+    if (!g_engine && !g_pro2 && !g_xbox && !g_dsp) return;
     push_locked(t, hand, al, fl, ah, fh);
     g_at[hand] = t;
     g_muted[hand] = false;

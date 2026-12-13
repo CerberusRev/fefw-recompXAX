@@ -2070,13 +2070,13 @@ void pool_scan_counts(uint64_t* full_scans, uint64_t* looks) {
     if (looks) *looks = g_pool_looks;
 }
 
-void pool_registered_textures(std::unordered_set<const Texture*>& out) {
+void pool_registered_textures(std::unordered_set<const Texture*>& out, std::vector<Ref<Texture>>* keep) {
     for (auto& pp : g_pool_pairs) {
         TexturePool* tp = pp->tp.get();
         if (!tp) continue;
         std::shared_lock<std::shared_mutex> lk(tp->lock);
         for (const TexturePool::Entry& e : tp->entries)
-            if (e.used && e.tex) out.insert(e.tex.get());
+            if (e.used && e.tex && out.insert(e.tex.get()).second && keep) keep->push_back(e.tex);   // referenced while the entry still holds it
     }
 }
 

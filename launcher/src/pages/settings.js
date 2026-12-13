@@ -33,6 +33,15 @@ function outputAllowsUltrawide(raw) {
   return wideAspect(w, h) || (w > 0 && h > 0 && w * 9 * 1.01 < h * 16);
 }
 
+/** Whether an [fefw] output value can be strictly wider than 16:9, so [fefw] ultrawide_hud affects it. */
+function outputAllowsWideHud(raw) {
+  const s = lowerOf(raw);
+  if (s === 'window') return true;
+  const m = s.match(/^(\d+)x(\d+)$/);
+  if (!m) return false;
+  return wideAspect(Number(m[1]), Number(m[2]));
+}
+
 /** Output pixel dimensions as the runtime fits them (fefw_res.cpp: window_output + res_fit_output), or null when dynamic/unknown. */
 function outputPixels(output, windowMode, windowSize, ultrawide, { handheld = false, wideMaxW = 5120 } = {}) {
   const s = lowerOf(output);
@@ -131,6 +140,17 @@ const TABS = [
           { id: 'ultrawide', type: 'toggle', label: 'settings.ultrawide.label', sec: 'fefw', key: 'ultrawide', def: 'auto', on: 'auto', off: 'off',
             onLabel: 'settings.ultrawide.auto', offLabel: 'settings.ultrawide.off', hint: 'settings.ultrawide.hint',
             lockedIf: (m) => !outputAllowsUltrawide(m.output) },
+          { id: 'ultrawide_hud', type: 'select', label: 'settings.ultrawideHud.label', sec: 'fefw', key: 'ultrawide_hud', def: '16:9',
+            normalize: (v) => {
+              const l = lowerOf(v);
+              if (['', 'off', '0', 'false', 'no', '16_9', '16x9'].includes(l)) return '16:9';
+              if (['21_9', '21x9'].includes(l)) return '21:9';
+              if (['full', 'auto', 'on', '1', 'true', 'yes'].includes(l)) return 'wide';
+              return l;
+            },
+            options: [['16:9', 'settings.ultrawideHud.16_9'], ['21:9', '21:9'], ['wide', 'settings.ultrawideHud.wide']],
+            hint: 'settings.ultrawideHud.hint',
+            lockedIf: (m) => !outputAllowsWideHud(m.output) || !m.ultrawide },
         ],
       },
       {
@@ -178,7 +198,7 @@ const TABS = [
         title: 'settings.sec.upscaling', icon: 'image-upscale', file: 'game', gpuNote: true,
         fields: [
           { id: 'upscaler', type: 'select', label: 'settings.upscaler.label', sec: 'dlss', key: 'upscaler', def: 'taau',
-            normalize: (v) => { const l = lowerOf(v); return l === 'fsr' ? 'fsr3' : l; },
+            normalize: (v) => { const l = lowerOf(v); return l === 'fsr' || l === 'fsr4' ? 'fsr3' : l; },
             options: [['taau', 'settings.upscaler.taau'], ['dlss', 'settings.upscaler.dlss', { nv: true }], ['fsr3', 'settings.upscaler.fsr3'],
               ['xess', 'settings.upscaler.xess'], ['auto', 'settings.upscaler.auto']],
             hint: IS_LINUX ? 'settings.upscaler.hintLinux' : 'settings.upscaler.hint' },
@@ -313,6 +333,13 @@ const TABS = [
         fields: [
           { id: 'jc2_mouse', type: 'select', label: 'settings.jc2Mouse.label', sec: 'input', key: 'jc2_mouse', def: 'auto',
             options: [['auto', 'settings.jc2Mouse.auto'], ['on', 'settings.jc2Mouse.on'], ['off', 'settings.jc2Mouse.off']], hint: 'settings.jc2Mouse.hint' },
+          // [fefw] mouse_style: point and click with the Windows pointer (pc), or the game's own Joy-Con 2 mouse controls (game).
+          { id: 'mouse_style', type: 'select', label: 'settings.mouseStyle.label', sec: 'fefw', key: 'mouse_style', def: 'pc',
+            options: [['pc', 'settings.mouseStyle.pc'], ['game', 'settings.mouseStyle.game']], hint: 'settings.mouseStyle.hint',
+            lockedIf: (m) => m.jc2_mouse === 'off' },
+          // [fefw] menu_pointer_commands: the battle command menu follows the pointer too (off: the wheel only).
+          { id: 'menu_pointer_commands', type: 'toggle', label: 'settings.menuPointerCommands.label', sec: 'fefw', key: 'menu_pointer_commands',
+            def: '0', hint: 'settings.menuPointerCommands.hint', lockedIf: (m) => m.jc2_mouse === 'off' || m.mouse_style === 'game' },
         ],
       },
     ],
@@ -579,6 +606,9 @@ export async function render(el, ctx) {
     if (f.id === 'ultrawide' && !outputAllowsUltrawide(model.output)) {
       out.push(`<span class="hint">${esc(t('settings.ultrawide.locked'))}</span>`);
     }
+    if (f.id === 'ultrawide_hud' && (!outputAllowsWideHud(model.output) || !model.ultrawide)) {
+      out.push(`<span class="hint">${esc(t('settings.ultrawideHud.locked'))}</span>`);
+    }
     if (f.id === 'frame_gen' && IS_LINUX && model.lsfg) {
       out.push(`<span class="hint">${esc(t('settings.frameGen.lsfgOverride'))}</span>`);
     }
@@ -789,7 +819,7 @@ export async function render(el, ctx) {
       const ready = [];
       if (nvOk() && r.dlss.found) ready.push('DLSS');
       if (r.xess?.found) ready.push('XeSS');
-      if (r.fsr_upscaling.found) ready.push('FSR 3');
+      if (r.fsr_upscaling.found) ready.push('FSR');
       ready.push('TAAU');
       put('[data-inline-status="upscaler"]', t('settings.upscaler.autoAvailable', { list: ready.join(' → ') }));
     }

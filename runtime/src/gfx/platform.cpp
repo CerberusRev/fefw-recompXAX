@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,7 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
+SDL_Cursor* g_cursor = nullptr;   // set_cursor_images' cursor: SDL uses it while it is set, so it lives until replaced (SDL_Quit frees it)
 bool g_borderless_only = false;
 
 struct OpenPad {
@@ -45,6 +47,14 @@ Uint64 g_pad_snapshot_at = 0;   // SDL ticks; 0 = not due (logged, or gamepads o
 constexpr Uint64 kPadRescanAfterMs[] = {500, 2000, 5000};   // each counted from init or the attempt before
 size_t g_pad_rescan = std::size(kPadRescanAfterMs);         // the next one; the size = none left
 Uint64 g_pad_rescan_from = 0;
+
+// blocked_switch2_pads(): read by the overlay on the presenting thread
+std::atomic<uint32_t> g_blocked_switch2{0};
+
+// The Switch 2 controllers SDL starts through libusb: Joy-Con 2 (right, left), Pro Controller, GameCube controller.
+bool is_switch2_pad(Uint16 vendor, Uint16 product) {
+    return vendor == 0x057E && (product == 0x2066 || product == 0x2067 || product == 0x2069 || product == 0x2073);
+}
 
 input::Event make_event(input::EventType type, uint64_t ts) {
     input::Event e;
@@ -276,8 +286,18 @@ void translate(const SDL_Event& ev) {
             // every joystick, also one SDL has no gamepad mapping for (which gets no GAMEPAD_ADDED)
             const SDL_JoystickID id = ev.jdevice.which;
             const char* name = SDL_GetJoystickNameForID(id);
-            NXLOG_I(kTag, "joystick %u added: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(id), name ? name : "unknown",
-                    SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), SDL_IsGamepad(id) ? 1 : 0);
+            const Uint16 vendor = SDL_GetJoystickVendorForID(id), product = SDL_GetJoystickProductForID(id);
+            const bool gamepad = SDL_IsGamepad(id);
+            NXLOG_I(kTag, "joystick %u added: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(id), name ? name : "unknown", vendor,
+                    product, gamepad ? 1 : 0);
+            // A Switch 2 controller SDL could not start (it is a plain joystick) because another program has the pad's second USB
+            // interface open: SDL starts the pad through it, and WinUSB lets one program at a time have it. Which program, Windows
+            // does not say. SDL does not try again while the game runs.
+            if (!gamepad && is_switch2_pad(vendor, product) && pad_diag::switch2_in_use(product)) {
+                NXLOG_W(kTag, "joystick %u is a Switch 2 controller another program is using: SDL could not start it",
+                        static_cast<unsigned>(id));
+                g_blocked_switch2.fetch_add(1, std::memory_order_relaxed);
+            }
             break;
         }
 
@@ -437,6 +457,7 @@ void shutdown() {
         input::gamepad_remove_info(p.id);
     }
     g_pads.clear();
+    g_cursor = nullptr;
     SDL_Quit();
     g_inited = false;
     NXLOG_I(kTag, "shutdown");
@@ -617,15 +638,31 @@ uint32_t window_display_id() {
 bool move_to_display(int number) {
     if (!g_window) return false;
     const std::vector<SDL_DisplayID> ids = display_ids();
-    if (number < 1 || number > static_cast<int>(ids.size())) return false;
+    if (number < 1 || number > static_cast<int>(ids.size())) {
+        NXLOG_W(kTag, "move_to_display(%d): no such display (%d connected); the window stays where it is", number, static_cast<int>(ids.size()));
+        return false;
+    }
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];
     if (SDL_GetDisplayForWindow(g_window) == id) return true;
+    // [display] move_refocus (on by default): leaving fullscreen, moving to another display and re-entering fullscreen can leave the
+    // window without input focus on the new monitor. Raise the window after the move only if it had input focus beforehand, so a
+    // start-up move while the player is in another program does not steal focus.
+    static const bool refocus = config_get_bool("display", "move_refocus", true);
+    const bool had_focus = focused();
     const FullscreenMode mode = fullscreen_mode();
     if (mode != FullscreenMode::Windowed && !set_fullscreen(FullscreenMode::Windowed)) return false;
     const bool ok = SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(id), SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     if (!ok) NXLOG_W(kTag, "move_to_display(%d) failed: %s", number, SDL_GetError());
     SDL_SyncWindow(g_window);
     if (mode != FullscreenMode::Windowed) set_fullscreen(mode);
+    const bool raise = refocus && had_focus;
+    if (raise) {
+        if (!SDL_RaiseWindow(g_window)) NXLOG_W(kTag, "move_to_display(%d): raise failed: %s", number, SDL_GetError());
+        SDL_SyncWindow(g_window);
+    }
+    NXLOG_I(kTag, "move_to_display(%d): on display %d, mode %d, input focus %d -> %d, keyboard focus %s, raised %d", number, window_display(),
+            static_cast<int>(fullscreen_mode()), had_focus ? 1 : 0, focused() ? 1 : 0,
+            SDL_GetKeyboardFocus() == g_window ? "this window" : (SDL_GetKeyboardFocus() ? "another window" : "none"), raise ? 1 : 0);
     return ok;
 }
 
@@ -648,6 +685,42 @@ void set_cursor_visible(bool on) {
     if (on == SDL_CursorVisible()) return;
     if (on) SDL_ShowCursor();
     else SDL_HideCursor();
+}
+
+bool set_cursor_images(const uint8_t* const* rgba, const int* sizes, int count, int hot_x, int hot_y) {
+    if (!g_inited) return false;
+    SDL_Cursor* cursor = nullptr;
+    if (count > 0) {
+        SDL_Surface* base = nullptr;
+        bool ok = true;
+        for (int i = 0; i < count && ok; ++i) {
+            const int n = sizes[i];
+            // SDL_PIXELFORMAT_RGBA32 is R, G, B, A bytes in memory whatever the byte order; duplicated so SDL owns the pixels
+            SDL_Surface* view = SDL_CreateSurfaceFrom(n, n, SDL_PIXELFORMAT_RGBA32, const_cast<uint8_t*>(rgba[i]), n * 4);
+            SDL_Surface* img = view ? SDL_DuplicateSurface(view) : nullptr;
+            SDL_DestroySurface(view);
+            if (!img) { ok = false; break; }
+            if (!base) { base = img; continue; }
+            ok = SDL_AddSurfaceAlternateImage(base, img);
+            SDL_DestroySurface(img);   // the base holds its own reference
+        }
+        if (ok && base) cursor = SDL_CreateColorCursor(base, hot_x, hot_y);
+        SDL_DestroySurface(base);
+        if (!cursor) {
+            NXLOG_W(kTag, "set_cursor_images: %s", SDL_GetError());
+            return false;
+        }
+        if (!SDL_SetCursor(cursor)) {
+            NXLOG_W(kTag, "SDL_SetCursor failed: %s", SDL_GetError());
+            SDL_DestroyCursor(cursor);
+            return false;
+        }
+    } else {
+        SDL_SetCursor(SDL_GetDefaultCursor());
+    }
+    if (g_cursor) SDL_DestroyCursor(g_cursor);
+    g_cursor = cursor;
+    return true;
 }
 
 void warp_mouse(float x, float y) {
@@ -698,6 +771,8 @@ void clear_quit() { g_quit = false; }
 void request_quit() { g_quit = true; }
 
 uint64_t ticks_ns() { return SDL_GetTicksNS(); }
+
+uint32_t blocked_switch2_pads() { return g_blocked_switch2.load(std::memory_order_relaxed); }
 
 // ---- gamepad polling, sensors and rumble ------------------------------------------------------------------------------
 

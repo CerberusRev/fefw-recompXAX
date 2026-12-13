@@ -3,8 +3,8 @@
 // amp_high, freq_high per hand) through the vibration sink in input_source.h; this module decides how it reaches the pad:
 //
 //   Auto       a DualSense gets haptics (audio on a cable, report 0x32 over Bluetooth), a Switch Pro Controller gets HD
-//              Rumble packets (cable or Bluetooth), an Xbox pad gets all four motors, everything else gets the standard
-//              two-motor rumble the runtime always had.
+//              Rumble packets (cable or Bluetooth), a Switch 2 Pro Controller HD Rumble 2 reports (cable), an Xbox pad gets
+//              all four motors, everything else gets the standard two-motor rumble the runtime always had.
 //   Off        nothing is sent (the game's vibration values are dropped).
 //   Rumble     always the standard SDL two-motor rumble, whatever the pad is.
 //
@@ -57,6 +57,7 @@ enum class Backend : uint8_t {
     DualSenseUsb,    // renhdrum 4-channel 48 kHz audio haptics
     DualSenseBt,     // renhdrum DualSense haptics over Bluetooth, HID report 0x32
     Xbox,            // renhdrum four-motor converter: grips and trigger motors
+    Pro2,            // renhdrum 64-byte HD Rumble 2 reports 0x02: Switch 2 Pro Controller, on a cable
 };
 const char* backend_name(Backend b);
 

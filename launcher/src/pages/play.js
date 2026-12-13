@@ -32,8 +32,14 @@ function chosenLabel(c) {
 }
 
 function gameStatusChip(s) {
-  if (s.state === 'running') return `<span class="chip warn">${icon('loader-circle', 'spin')}${esc(t('play.running'))}</span>`;
+  if (s.state === 'running') {
+    if (s.stopping) return '';
+    return `<span class="chip warn">${icon('loader-circle', 'spin')}${esc(t('play.running'))}</span>`;
+  }
   if (s.state === 'exited') {
+    if (!s.crashed && s.stopped) {
+      return `<span class="chip ok">${icon('circle-check')}${esc(t('play.stopped'))}</span>`;
+    }
     const code = s.code === null || s.code === undefined ? t('play.noExitCode') : t('play.codeWithHex', { code: s.code, hex: hex(s.code) });
     return s.crashed
       ? `<span class="chip danger">${icon('circle-alert')}${esc(t('play.crashed', { code }))}</span>`
@@ -409,6 +415,7 @@ export async function render(el, ctx) {
   function draw() {
     shutBrowseMenu();
     const running = status.state === 'running';
+    const stopping = running && !!status.stopping;
     const chosen = report && report.chosen;
     const savedMatch = saved === path;
     const setupRunning = !!(setup && setup.progress.state === 'running');
@@ -430,7 +437,9 @@ export async function render(el, ctx) {
 
         ${ready || running || status.state === 'exited' ? `
           <div class="row wrap">
-            <button type="button" class="btn primary big" id="play" ${ready && !running ? '' : 'disabled'}>${icon('play')}${esc(t(running ? 'play.running' : 'play.title'))}</button>
+            ${running
+              ? `<button type="button" class="btn danger big" id="stop" ${stopping ? 'disabled' : ''}>${icon(stopping ? 'loader-circle' : 'square', stopping ? 'spin' : '')}${esc(t(stopping ? 'play.stopping' : 'play.stop'))}</button>`
+              : `<button type="button" class="btn primary big" id="play" ${ready ? '' : 'disabled'}>${icon('play')}${esc(t('play.title'))}</button>`}
             ${gameStatusChip(status)}
           </div>` : ''}
 
@@ -478,6 +487,16 @@ export async function render(el, ctx) {
       btn.disabled = false;
       if (!go) return;
       api('play').catch((e) => toast(errText(e), 'error'));
+    });
+    el.querySelector('#stop')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('stop_game');
+      } catch (e) {
+        btn.disabled = false;
+        toast(errText(e), 'error');
+      }
     });
 
     el.querySelector('#send-reports')?.addEventListener('change', async (ev) => {
@@ -585,6 +604,7 @@ export async function render(el, ctx) {
     draw();
   });
   ctx.onStatus((s) => {
+    if ((s.seq ?? 0) < (status.seq ?? 0)) return;
     status = s;
     draw();
     if (s.state === 'exited') checkMemory();
