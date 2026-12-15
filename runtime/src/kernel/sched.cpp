@@ -251,8 +251,22 @@ void init_locked() {
         if (want & usable) usable &= want;
         NXLOG_I("sched", "host_cpus %s: using processors %llx of %llx", cpus.c_str(), (unsigned long long)usable, (unsigned long long)proc);
     } else if (g_info.soft) {                   // soft: leave the physical core of processor 0 (DPCs, interrupts) out when enough remain
+        const std::vector<PhysCore> all_cores = phys_cores_fastest_first(usable);
         const uint64_t trimmed = usable & ~cpu0_core_mask();
-        if (cores_fastest_first(trimmed).size() >= static_cast<size_t>(nc)) usable = trimmed;
+        const std::vector<PhysCore> trim_cores = phys_cores_fastest_first(trimmed);
+        bool keep_cpu0_pcore = false;
+        if (cores_are_hybrid(all_cores)) {
+            const int top_eff = all_cores.front().eff;
+            size_t p_all = 0, p_trim = 0;
+            for (const PhysCore& c : all_cores)
+                if (c.eff == top_eff) ++p_all;
+            for (const PhysCore& c : trim_cores)
+                if (c.eff == top_eff) ++p_trim;
+            // On hybrid CPUs with scarce performance cores (e.g. 3P+5E handhelds for 6 console cores),
+            // do not exclude CPU 0's core if doing so drops available P-cores below nc.
+            keep_cpu0_pcore = (p_trim < p_all && p_trim < static_cast<size_t>(nc));
+        }
+        if (!keep_cpu0_pcore && trim_cores.size() >= static_cast<size_t>(nc)) usable = trimmed;
     }
     g_info.pool = usable;                       // soft: every guest thread's affinity; strict: the widened affinity of a starvation boost
     if (cpus.empty()) {

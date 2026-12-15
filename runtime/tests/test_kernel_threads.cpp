@@ -891,9 +891,18 @@ NXTEST(hybrid_core_ordering_and_reserve) {
     k::sched_reset_for_tests();
     const k::SchedInfo base = k::sched_info();
     if (base.active) {
-        int top_n = 0;
-        const int max_eff = max_eff_in(base.pool, &top_n);
+        DWORD_PTR proc = 0, sys = 0;
+        GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+        int proc_top_n = 0, pool_top_n = 0;
+        const int proc_max_eff = max_eff_in(static_cast<uint64_t>(proc), &proc_top_n);
+        const int max_eff = max_eff_in(base.pool, &pool_top_n);
         if (max_eff >= 0) CHECK_EQ(eff_of_mask(base.host_masks[0]), max_eff);
+        // On hybrid CPUs whose total P-cores do not exceed app_cores, CPU 0's P-core must be kept in the pool.
+        if (proc_max_eff > 0 && proc_top_n <= base.cores) {
+            CHECK_EQ(pool_top_n, proc_top_n);
+            for (int i = 0; i < proc_top_n && i < base.cores; ++i)
+                CHECK_EQ(eff_of_mask(base.host_masks[i]), proc_max_eff);
+        }
     }
 
     nxrt::config_set("sched", "affinity", "soft");
