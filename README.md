@@ -1,13 +1,11 @@
-# <img src="launcher/src-tauri/steam-art/icon.png" alt="" height="48" align="absmiddle"> fefw-recomp
+# <img src="launcher/src-tauri/steam-art/icon.png" alt="" height="48" align="absmiddle"> fefw-recompXAX
 
-A native Windows PC port of **Fire Emblem: Fortune's Weave** (Nintendo Switch 2), made by static recompilation. The game's code is
-translated to C++ and compiled into a regular Windows program, which runs on a small runtime that stands in for the console's system
-software and draws with Vulkan. It is not an emulator. It also runs on Linux and handhelds through Proton.
+A handheld-optimized fork of **[metrist38/fefw-recomp](https://github.com/metrist38/fefw-recomp)** — a native Windows PC port of **Fire Emblem: Fortune's Weave** (Nintendo Switch 2), made by static recompilation. The game's code is translated to C++ and compiled into a regular Windows program, which runs on a small runtime that stands in for the console's system software and draws with Vulkan. It is not an emulator. It also runs on Linux and handhelds through Proton.
 
 <p>
-<a href="https://github.com/metrist38/fefw-recomp/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/windows-light.svg"><img alt="Download for Windows" src="docs/badges/windows-dark.svg" height="48"></picture></a>
-<a href="https://github.com/metrist38/fefw-recomp/releases/latest/download/fefw-recomp-install.desktop"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/handheld-light.svg"><img alt="Download for handhelds" src="docs/badges/handheld-dark.svg" height="48"></picture></a>
-<a href="https://github.com/metrist38/fefw-recomp/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/linux-light.svg"><img alt="Download for Linux" src="docs/badges/linux-dark.svg" height="48"></picture></a>
+<a href="https://github.com/CerberusRev/fefw-recompXAX/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/windows-light.svg"><img alt="Download for Windows" src="docs/badges/windows-dark.svg" height="48"></picture></a>
+<a href="https://github.com/CerberusRev/fefw-recompXAX/releases/latest/download/fefw-recomp-install.desktop"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/handheld-light.svg"><img alt="Download for handhelds" src="docs/badges/handheld-dark.svg" height="48"></picture></a>
+<a href="https://github.com/CerberusRev/fefw-recompXAX/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/linux-light.svg"><img alt="Download for Linux" src="docs/badges/linux-dark.svg" height="48"></picture></a>
 </p>
 
 **How to install:** [Windows](#windows) · [Steam Deck and other handhelds](#steam-deck-and-other-handhelds) · [desktop Linux](#linux)
@@ -18,6 +16,19 @@ software and draws with Vulkan. It is not an emulator. It also runs on Linux and
 > [LEGAL.md](LEGAL.md).
 >
 > Not affiliated with or endorsed by Nintendo or Intelligent Systems.
+
+## How `fefw-recompXAX` differs from other forks
+
+`fefw-recompXAX` stays closely synced with upstream **[metrist38/fefw-recomp](https://github.com/metrist38/fefw-recomp)** (keeping full desktop Windows, Linux, Steam Deck, mod, upscaler, and launcher compatibility), while focusing specifically on **real-hardware profiling and frame-pacing optimizations for power-limited hybrid handhelds** — primarily developed and ABBA-benchmarked on the **ROG Xbox Ally X** (AMD Ryzen AI Z2 Extreme: 3 Zen 5 P-cores + 5 Zen 5c E-cores, 16 threads, 8 GiB VRAM, tested across 17–35 W profiles with primary focus on 20 W unplugged).
+
+Key differences from upstream and other forks:
+
+- **Scarce-P-core hybrid CPU scheduling** (`runtime/src/kernel/sched.cpp`): Keeps CPU 0 (P-core) in the guest thread pool on hybrid CPUs with 3 or fewer P-cores instead of reserving it away from game threads, preventing P-core starvation on Z2 Extreme and similar hybrid APUs.
+- **Handheld kernel sync & thread scheduling tuning** (`runtime/src/kernel/kernel_sync.cpp`): Tuned 8-core scheduling and raised the 8-core default `wait_spin` from 10 µs to 30 µs to reduce synchronization stalls and micro-hitches under tight TDP budgets.
+- **Handheld-profiled runtime PGO** (`runtime/pgo/fefw_rt.profdata`): Re-recorded on the ROG Xbox Ally X and ABBA-verified on held-out Dagsion hub routes at 20 W unplugged (**-3.7% to -5.2%** render-thread NVN replay time across 4/4 pairs, tighter p95 frame pacing, and lower GPU power/temp).
+- **Controller-first System menu integration** (`runtime/games/fefw/fefw_sysmenu.cpp`): Adds **Recomp Options** and **Quit Game** directly inside the in-game System menu (adapted from [Obelisk Chamber](https://github.com/xinthefreefallxai/ObeliskChamber)), so handheld players can adjust runtime settings or quit cleanly with a controller without needing `F1` or `Alt+F4`.
+
+Desktop players and non-hybrid handhelds can still run this build normally (none of the handheld tuning regresses desktop behavior), and upstream improvements from `metrist38/fefw-recomp` are merged regularly.
 
 ## The launcher
 
@@ -202,13 +213,14 @@ See [docs/BUILDING.md](docs/BUILDING.md). Contributions are welcome.
 
 This project stands on the work of others. Thank you.
 
-- [Goldoire](https://github.com/Goldoire), who created fefw-recomp and made every release up to 0.2.0.
-- The forks whose work has been ported here: [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber)
-  (fixes, performance and frame pacing changes), [stephenjayakar/fefw-recomp](https://github.com/stephenjayakar/fefw-recomp) (Stephen
-  Jayakar: the recompiler, stutter and PGO performance work) and [Kompas9/fefw-recomp](https://github.com/Kompas9/fefw-recomp) (Paulius:
-  the alpha test shader variant, shader preparation at Set up, the tutorial pager's D-pad prompts and quieter logs).
-- [XiONDiGiTaL/EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave): the settings panels for code mods, by
-  [Mi-Kel](https://github.com/Mi-Kel), taken here by way of ObeliskChamber.
+- **Goldoire**, who originally created `fefw-recomp` and made every release up to 0.2.0.
+- **[metrist38/fefw-recomp](https://github.com/metrist38/fefw-recomp)**, the primary upstream repository this fork is built on.
+- The sibling forks whose work has been ported here and upstream: **[xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber)**
+  (fixes, performance, frame pacing, and the System menu integration), **[XiONDiGiTaL/EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)**
+  (compressed texture-array fixes and the settings panels for code mods by [Mi-Kel](https://github.com/Mi-Kel)),
+  [stephenjayakar/fefw-recomp](https://github.com/stephenjayakar/fefw-recomp) (Stephen Jayakar: the recompiler, stutter and PGO
+  performance work), and [Kompas9/fefw-recomp](https://github.com/Kompas9/fefw-recomp) (Paulius: the alpha test shader variant, shader
+  preparation at Set up, the tutorial pager's D-pad prompts and quieter logs).
 - Everyone who has sent changes to this repository, among them moistman7, Paulius, Stellarznith, Abubakar-ux, ranbinrang-rgb, itaskaev2
   and Ruben Ripalda.
 - [nxrecomp](https://github.com/drakolordx7/nxrecomp) by drakolordx7: the recompiler this is built on.
