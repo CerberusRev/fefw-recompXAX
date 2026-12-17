@@ -174,7 +174,7 @@ bool wait_spin_on(bool* is_auto = nullptr) {
         if (is_auto) *is_auto = true;
         const int cores = physical_core_count();
         const bool r = cores >= 8;
-        if (r && host_is_handheld()) NXLOG_I("kernel", "[kernel] wait_spin = auto: handheld (main+Basic_Worker 10 us, %d physical cores)", cores);
+        if (r && host_is_handheld()) NXLOG_I("kernel", "[kernel] wait_spin = auto: handheld (main+Basic_Worker 30 us, %d physical cores)", cores);
         else NXLOG_I("kernel", "[kernel] wait_spin = auto: %s (%d physical cores)", r ? "on" : "off", cores);
         return r;
     }
@@ -189,7 +189,7 @@ const WaitTuning& wait_tuning() {      // first called before g_k is taken (conf
         bool auto_spin = false;
         const bool spin_set = wait_spin_on(&auto_spin);
         const bool handheld_auto = spin_set && auto_spin && host_is_handheld();
-        const int64_t def_us = spin_set ? (handheld_auto ? 10 : 30) : 0;
+        const int64_t def_us = spin_set ? 30 : 0;
         const char* def_spin_threads = spin_set ? "main,Basic_Worker" : "";
         const char* def_lock_threads = spin_set ? (handheld_auto ? "main,Basic_Worker" : "main") : "";
         const int64_t us = config_get_int("kernel", "spin_us", def_us);
