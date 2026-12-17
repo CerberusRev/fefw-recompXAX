@@ -48,6 +48,8 @@ same LLVM version's `compiler-rt/lib/profile`, with the static C runtime; name i
 
 ## The committed profile
 
-Recorded on 27 Nov 2026 with clang 23.1.5 from two scripted runs: a battle map (idle, camera, cursor) and the Leda transition
-with its first cutscene. The Dagsion hub was left out and used for the comparison (PERF_NOTES.md). It holds counters and function
-names of the runtime and its libraries, no game code and no file paths.
+Recorded on 17 Dec 2026 with clang 23.1.7 (LLVM indexed profile format v14, compatible with CI's LLVM 23.1.5) from a scripted
+`dagsion_midtown.tt` run on ROG Xbox Ally X (`wait_spin=30`, 25,051 functions, 154,022 blocks, 95.8B counts). The held-out
+`dagsion-matched.tt` route was left out and used for 4-pair ABBA verification (`hub_rotate` render replay -5.23% 4/4,
+`hub_still` render replay -3.73% 4/4, p95 -1.14% 4/4). It holds counters and function names of the runtime and its libraries,
+no game code and no file paths.
